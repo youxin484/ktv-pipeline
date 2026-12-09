@@ -4,6 +4,7 @@ import difflib
 import math
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -209,8 +210,122 @@ class AlignmentWindow:
     end: float
 
 
-def match_asr_boundaries(texts, words, convert=None, *, glyph_guides=None):
+ANCHOR_TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)*|[^\W_a-z0-9]")
+EN_LEADING_INTERJECTION = re.compile(r"^\s*(?:oh|ooh|ah|uh)[,\s]+", re.I)
+
+
+def anchor_tokens(text):
+    parts = [hiragana(ch).casefold().replace("’", "'") for ch in text]
+    origins = [i for i, part in enumerate(parts) for _ in part]
+    return [(match.group(), origins[match.start()], origins[match.end() - 1] + 1)
+            for match in ANCHOR_TOKEN.finditer("".join(parts))]
+
+
+def match_anchor_tokens(lyrics, transcript):
+    """Match ordered words, preferring the same occurrence of a repeated verse."""
+    if not lyrics or not transcript:
+        return []
+    width = len(transcript) + 1
+    previous = [0.0] * width
+    trace = []
+    begin, end = transcript[0][1], transcript[-1][2]
+    progress = [0.65 * j / max(1, len(transcript) - 1)
+                + 0.35 * (start - begin) / max(1.0, end - begin)
+                for j, (_, start, _, _) in enumerate(transcript)]
+    for i, token in enumerate(lyrics):
+        current = [0.0] * width
+        direction = bytearray(width)
+        lyric_progress = i / max(1, len(lyrics) - 1)
+        for j, (heard, _, _, confidence) in enumerate(transcript, 1):
+            if previous[j] >= current[j - 1]:
+                current[j] = previous[j]
+            else:
+                current[j], direction[j] = current[j - 1], 2
+            distance = abs(lyric_progress - progress[j - 1])
+            if token == heard and distance <= 0.28:
+                score = previous[j - 1] + 1.0 + 0.15 * confidence - 1.65 * distance
+                if score > current[j]:
+                    current[j], direction[j] = score, 1
+        previous = current
+        trace.append(direction)
+    pairs = []
+    i, j = len(lyrics), len(transcript)
+    while i and j:
+        step = trace[i - 1][j]
+        if step == 1:
+            pairs.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif step == 2:
+            j -= 1
+        else:
+            i -= 1
+    return pairs[::-1]
+
+
+def match_word_anchors(texts, words, glyph_guides):
+    lyrics, line_tokens = [], []
+    for text in texts:
+        tokens = anchor_tokens(text)
+        line_tokens.append(tokens)
+        lyrics.extend(word for word, _, _ in tokens)
+    transcript = []
+    for word_index, (text, start, end, confidence) in enumerate(words):
+        tokens = anchor_tokens(text)
+        if end <= start or not tokens:
+            continue
+        # Whisper can fold an untranscribed chant into the following short word.
+        if (len(tokens) == 1 and len(tokens[0][0]) <= 4 and end - start > 1.2
+                and word_index + 1 < len(words) and 0 <= words[word_index + 1][1] - end < 0.12):
+            start = end - 0.30
+        step = (end - start) / len(tokens)
+        for i, (word, _, _) in enumerate(tokens):
+            a = start + i * step
+            if not transcript or a > transcript[-1][1]:
+                transcript.append((word, a, a + step, confidence))
+    positions = dict(match_anchor_tokens(lyrics, transcript))
+    starts, ends = {}, {}
+    offset = 0
+    for line, tokens in enumerate(line_tokens):
+        matches = [(i, transcript[positions[offset + i]]) for i in range(len(tokens)) if offset + i in positions]
+        offset += len(tokens)
+        if len(matches) < max(2, 0.60 * len(tokens)):
+            continue
+        if any(b[1] - a[2] > max(1.0, (j - i) * 0.35) for (i, a), (j, b) in zip(matches, matches[1:])):
+            continue
+        score = len(matches) / len(tokens)
+        first, first_word = matches[0]
+        last, last_word = matches[-1]
+        if first == 0 and first_word[3] >= 0.55:
+            starts[line] = (first_word[1], score)
+        if last == len(tokens) - 1 and last_word[3] >= 0.55:
+            ends[line] = (last_word[2], score)
+        if glyph_guides is not None:
+            guide = {glyph: (a, b) for i, (_, a, b, prob) in matches if prob >= 0.40
+                     for glyph in range(tokens[i][1], tokens[i][2])}
+            if guide:
+                glyph_guides[line] = guide
+    return starts, ends
+
+
+def missing_english_refrain_anchors(texts, words):
+    """Detect repeated lead-vocal lines the rough transcript mostly omitted."""
+    lines = [tuple(word for word, _, _ in anchor_tokens(text)) for text in texts]
+    repeated = {line: count for line, count in Counter(lines).items()
+                if count >= 3 and len(line) >= 3 and len(set(line)) >= 2}
+    if not repeated:
+        return 0
+    guides = {}
+    match_word_anchors(texts, words, guides)
+    missing = Counter(line for i, line in enumerate(lines) if i not in guides and line in repeated)
+    return sum(count for line, count in missing.items() if count >= 2 and 2 * count >= repeated[line])
+
+
+def match_asr_boundaries(texts, words, convert=None, *, glyph_guides=None, language=""):
     """Find reliable line starts and ends in a monotonic transcript match."""
+    if not words:
+        return {}, {}
+    if language == "en":
+        return match_word_anchors(texts, words, glyph_guides)
     starts, ends, guide_scores = {}, {}, {}
 
     def key(text, phonetic):
@@ -358,6 +473,19 @@ def emission_predictor(torch, bundle, device, log):
     return predict
 
 
+def token_time_guides(block, guides):
+    token_guides = {}
+    pos = 0
+    for (_, readings, by_mora, _, _), guide in zip(block, guides):
+        for reading, groups in zip(readings, by_mora):
+            bounds = [guide[j] for j in range(reading.start, reading.end) if j in guide]
+            size = sum(map(len, groups))
+            if bounds:
+                token_guides.update((k, (bounds[0][0], bounds[-1][1])) for k in range(pos, pos + size))
+            pos += size
+    return token_guides
+
+
 def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="ja",
                  asr_words=(), seam_silences=None):
     torch, torchaudio, bundle = load_backend()
@@ -383,13 +511,13 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
     duration = waveform.shape[-1] / bundle.sample_rate
     texts = [line[0]["text"] for line in lyrics]
     guides = {}
-    starts, ends = match_asr_boundaries(texts, asr_words, convert, glyph_guides=guides) if asr_words else ({}, {})
+    starts, ends = match_asr_boundaries(texts, asr_words, convert, glyph_guides=guides, language=language)
     quiet_spans = interludes if seam_silences is None else seam_silences
     windows = plan_windows(len(texts), starts, ends, duration, quiet_spans)
     if len(windows) == 1 and duration > TARGET_WINDOW_MAX:
         log("MMS_FA 未找到可靠的相邻歌词锚点，保留一个搜索窗")
     predict = emission_predictor(torch, bundle, device, log)
-    def decode_interval(block, start, end, token_guides=None):
+    def decode_interval(block, start, end, token_guides=None, guide_weight=36):
         left = max(0, round((start - 3) * bundle.sample_rate))
         right = min(waveform.shape[-1], round((end + 3) * bundle.sample_rate))
         offset = left / bundle.sample_rate
@@ -408,7 +536,7 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
                 emission[:, a:b, 1:] = -torch.inf
                 emission[:, a:b, 0] = 0.0
         return decode_window(block, emission, offset, seconds_per_frame, torch, torchaudio,
-                             token_guides=token_guides)
+                             token_guides=token_guides, guide_weight=guide_weight)
 
     entries = []
     for window in windows:
@@ -416,7 +544,13 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
             f"{window.start:.2f}–{window.end:.2f}s"
             f"（音频 {max(0, window.start - 3):.2f}–{min(duration, window.end + 3):.2f}s）")
         block = lyrics[window.first_line:window.stop_line]
-        decoded = decode_interval(block, window.start, window.end)
+        # Word priors keep repeated English lines in their own part of the window,
+        # including lines between anchors that Whisper skipped.
+        window_guides = token_time_guides(block, (
+            {j: span for j, span in guides.get(i, {}).items() if window.start <= span[0] < window.end}
+            for i in range(window.first_line, window.stop_line)
+        )) if language == "en" else None
+        decoded = decode_interval(block, window.start, window.end, window_guides, guide_weight=18)
         for entry in decoded:
             entry["_ctc_window"] = (window.start, window.end)
             entry["_ctc_raw_chars"] = entry["chars"].copy()
@@ -448,15 +582,7 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
             if end - start < 0.15:
                 continue
             try:
-                _, readings, by_mora, _, _ = block[i]
-                token_guides = {}
-                pos = 0
-                for reading, groups in zip(readings, by_mora):
-                    bounds = [guide[j] for j in range(reading.start, reading.end) if j in guide]
-                    size = sum(map(len, groups))
-                    if bounds:
-                        token_guides.update((k, (bounds[0][0], bounds[-1][1])) for k in range(pos, pos + size))
-                    pos += size
+                token_guides = token_time_guides(block[i:i + 1], [guide])
                 corrected, = decode_interval(block[i:i + 1], start, end, token_guides)
                 if has_stall(corrected):
                     continue
@@ -470,6 +596,8 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
             floor = decoded[i - 1]["end"] if i else window.start
             if trim_opening_across_vocal_break(entry, quiet_spans, start_hint):
                 log(f"MMS_FA 第 {index + 1} 句首音跨越人声停顿，已移到复唱位置")
+            elif language == "en" and tighten_english_pickup(entry, guides.get(index, {}), quiet_spans, floor):
+                log(f"MMS_FA 第 {index + 1} 句英文语气词已贴近首个可靠词锚")
             elif pull_isolated_prefix(entry, start_hint, floor):
                 log(f"MMS_FA 第 {index + 1} 句孤立前置字已拉回")
         entries.extend(decoded)
@@ -481,6 +609,31 @@ def has_stall(entry):
     spans = [span for span in entry["chars"] if span is not None]
     return (any(b[0] - a[0] > STALL_SECONDS for a, b in zip(spans, spans[1:]))
             or any(b - a > STALL_SECONDS for a, b in spans[:-1]))
+
+
+def tighten_english_pickup(entry, guide, quiet_spans, floor):
+    prefix = EN_LEADING_INTERJECTION.match(entry["text"])
+    if prefix is None or not guide or min(guide) != prefix.end():
+        return False
+    body_index = prefix.end()
+    span = entry["chars"][body_index]
+    if span is None:
+        return False
+    body_start = span[0]
+    anchor = guide[body_index][0]
+    old_start = entry["start"]
+    if (abs(body_start - anchor) > 0.20 or anchor - old_start < 0.25
+            or not any(old_start < b <= body_start and a < b - 0.09 for a, b in quiet_spans)):
+        return False
+    start = max(anchor - 0.10, floor)
+    if not old_start < start < body_start:
+        return False
+    scale = (body_start - start) / (body_start - old_start)
+    for i, span in enumerate(entry["chars"][:body_index]):
+        if span is not None:
+            entry["chars"][i] = tuple(start + (t - old_start) * scale for t in span)
+    entry["start"] = start
+    return True
 
 
 def trim_opening_across_vocal_break(entry, quiet_spans, start_hint=None):
@@ -557,7 +710,7 @@ def pull_isolated_prefix(entry, start_hint=None, floor=0.0):
 
 
 def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio,
-                  start_biases=None, token_guides=None):
+                  start_biases=None, token_guides=None, guide_weight=36):
     target = [token for _, _, _, _, ids in lyrics for token in ids]
     if start_biases or token_guides:
         # Alias the selected line's first label so its time prior never affects
@@ -572,7 +725,7 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
                 priors[pos] = (stamp - 0.18, stamp + 0.18, 16)
             pos += len(ids)
         for pos, (lo, hi) in (token_guides or {}).items():
-            priors[pos] = (lo - 0.08, hi + 0.08, 36)
+            priors[pos] = (lo - 0.08, hi + 0.08, guide_weight)
         base_tokens = target.copy()
         for pos, (lo, hi, weight) in priors.items():
             token = base_tokens[pos]

@@ -93,6 +93,60 @@ def test_ctc_windows_split_at_matched_boundaries_and_keep_silence():
     ]
 
 
+def test_english_anchors_keep_refrain_occurrences_in_order():
+    refrain = "Under the silver moon"
+    lyrics = ["Walking through a quiet city", refrain, "Open up the gate tonight",
+              refrain, "We go dancing in the rain", refrain, "Morning comes to take us home"]
+    recalled = [lyrics[0], lyrics[1], lyrics[2], lyrics[4], lyrics[5], lyrics[6]]
+    words = [(line, start, start + 1.6, 0.99) for line, start in zip(recalled, (8, 22, 31, 67, 80, 90))]
+    guides = {}
+    starts, ends = ja_ctc.match_asr_boundaries(lyrics, words, glyph_guides=guides, language="en")
+    assert list(starts) == [0, 1, 2, 4, 5, 6]
+    assert [starts[i][0] for i in starts] == [8, 22, 31, 67, 80, 90]
+    assert ends[1][0] == pytest.approx(23.6)
+    assert guides[5][0][0] == 80
+
+
+def test_english_anchor_progress_rejects_a_remote_refrain():
+    lyrics = ["morning"] * 30 + ["silver", "moon"]
+    heard = [("silver", 0.0, 0.4, 0.99), ("moon", 0.5, 0.8, 0.99)]
+    heard += [("rain", i, i + 0.4, 0.95) for i in range(1, 30)]
+    assert ja_ctc.match_anchor_tokens(lyrics, heard) == []
+
+
+def test_missing_english_refrain_anchors_detect_local_asr_omissions():
+    chorus = "oh I oh I"
+    lyrics = ["start right here", chorus, "follow the path", chorus, "see the light", chorus, "find your way home"]
+    full = [(line, 2.0 * i, 2.0 * i + 1, 0.99) for i, line in enumerate(lyrics)]
+    sparse = [word for i, word in enumerate(full) if i not in {1, 3}]
+    assert ja_ctc.missing_english_refrain_anchors(lyrics, sparse) == 2
+    assert ja_ctc.missing_english_refrain_anchors(lyrics, full) == 0
+
+
+def test_english_anchor_guides_keep_original_glyph_offsets():
+    words = [("find", 1.0, 1.2, 0.99), ("moon", 1.25, 1.5, 0.99)]
+    guides = {}
+    ja_ctc.match_asr_boundaries(["ﬁnd Ｍｏｏｎ"], words, glyph_guides=guides, language="en")
+    assert guides[0][0] == (1.0, 1.2)
+    assert 3 not in guides[0]
+    assert guides[0][4] == (1.25, 1.5)
+
+
+def test_english_asr_does_not_attach_a_missed_chant_to_the_next_short_word():
+    words = [("I'm", 3.0, 6.25, 0.99), ("heading", 6.28, 6.5, 0.99), ("home", 6.5, 6.8, 0.95)]
+    starts, _ = ja_ctc.match_asr_boundaries(["I'm heading home"], words, language="en")
+    assert starts[0][0] == pytest.approx(5.95)
+
+
+@pytest.mark.parametrize(("quiet", "expected"), [([(3.1, 3.25)], 3.4), ([], 3.0)])
+def test_english_unmatched_interjection_only_moves_after_a_vocal_break(quiet, expected):
+    cue = {"text": "Oh, I'm", "start": 3.0,
+           "chars": [(3.0, 3.02), (3.47, 3.49), None, None, (3.5, 3.55), None, (3.56, 3.62)]}
+    ja_ctc.tighten_english_pickup(cue, {4: (3.5, 3.62)}, quiet, 2.9)
+    assert cue["start"] == pytest.approx(expected)
+    assert cue["chars"][4] == (3.5, 3.55)
+
+
 def test_ctc_local_anchor_preserves_offsets_and_other_labels():
     torch = pytest.importorskip("torch")
     torchaudio = pytest.importorskip("torchaudio")

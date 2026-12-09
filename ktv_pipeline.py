@@ -3097,7 +3097,7 @@ def pipeline(args, *, budget=None) -> dict:
     if lang_code in {"ja", "zh", "en"}:
         emit("align", f"{lang_code} 强制对齐：本地 ASR 锚点 + 分段 MMS_FA CTC")
         try:
-            from ja_ctc import TARGET_WINDOW_MAX, align_lyrics
+            from ja_ctc import TARGET_WINDOW_MAX, align_lyrics, missing_english_refrain_anchors
 
             if vocals is None and not separation_attempted:
                 emit("demucs", "MMS_FA 对齐使用 Demucs 人声")
@@ -3119,9 +3119,24 @@ def pipeline(args, *, budget=None) -> dict:
                     anchors = asr_anchor_words(result)
                 except Exception as exc:
                     log(f"本地 ASR 粗锚点不可用：{exc}", "警告")
+            texts = [line["text"] for line in fixed]
+            missing = (missing_english_refrain_anchors(texts, anchors)
+                       if lang_code == "en" and anchors and args.asr_model in {"tiny", "base", "small"} else 0)
+            if missing:
+                log("英文重复句缺少足够词锚，使用本地 medium 复核人声")
+                model = None
+                try:
+                    review_model = load_asr("medium", device)
+                    reviewed = asr_anchor_words(transcribe_audio(review_model, vocals, lang_code))
+                    if reviewed and missing_english_refrain_anchors(texts, reviewed) < missing:
+                        anchors = reviewed
+                except Exception as exc:
+                    log(f"英文重复句复核失败，使用已有词锚：{exc}", "警告")
+                finally:
+                    review_model = None
             # Release Whisper weights before putting the acoustic model on GPU.
             model = None
-            seams = detect_interlude_silences(vocals, min_len=0.18)
+            seams = detect_interlude_silences(vocals, min_len=0.10 if lang_code == "en" else 0.18)
             entries = align_lyrics(fixed, vocals, interludes, read_wav=read_wav_mono,
                                    device=device, log=log, language=lang_code, asr_words=anchors,
                                    seam_silences=seams)
