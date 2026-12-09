@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""auto_ktv.py —— 全自动端到端 KTV 流水线（歌名 → 下载 MV → 出片 → 封面 → 投稿）。
+
+单首：  python auto_ktv.py "YOASOBI アイドル" --upload
+批量：  python auto_ktv.py --batch songs.txt --upload
+本地：  python auto_ktv.py --video cache/x.mp4 --title-hint "残酷な天使のテーゼ 高橋洋子"
+
+纪律：整首歌最多 2 次 deepseek-chat（选片 1 次 + 歌词/文案 1 次），给 --video 就走 1 次。
+不加 --upload 时一律 dry-run：只打印完整 biliup 命令，不发请求。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import ktv_pipeline as kp  # noqa: E402
+
+DEFAULT_CACHE = HERE / ".ktv_cache" / "downloads"
+MAX_API_CALLS = 2
+
+
+# ---------------------------------------------------------------- 命名与清理
+
+
+def sanitize_title(text: str, limit: int = 80) -> str:
+    """清掉重复/残缺的 KTV 后缀、半截括号、多余分隔符。"""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    # 开头的【KTV】/（KTV）之类整体去掉
+    t = re.sub(r"^\s*[【\[\(（]\s*KTV[^】\]\)）]*[】\]\)）]\s*", "", t, flags=re.I)
+    # 从第一个「KTV」起整段砍掉（标题里 KTV 一律是后缀噪音）
+    m = re.search(r"\s*[（(\[【]?\s*KTV", t, flags=re.I)
+    if m and m.start() > 0:
+        t = t[: m.start()]
+    # 半截括号/引号
+    t = re.sub(r"[（(\[【「『][^）)\]】」』]*$", "", t)
+    t = re.sub(r"[）)\]】]+\s*$", "", t)
+    t = re.sub(r"\s*([,，、·｜|\-—/])\s*$", "", t)
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.strip(" ｜|-—,，。·")[:limit] or "KTV"
+
+
+def safe_name(text: str, limit: int = 60) -> str:
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", text or "").strip(" ._")
+    s = re.sub(r"_{2,}", "_", s)
+    return (s or "ktv")[:limit]
+
+
+def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0):
+    """Match the persisted song identity and the requested resolution cap."""
+    for video in sorted(cache_dir.rglob("*.mp4"), key=lambda p: -p.stat().st_size):
+        side = video.with_name(video.name + ".source.json")
+        try:
+            data = json.loads(side.read_text(encoding="utf-8"))
+            if not kp.cache_matches_song(data, hint):
+                continue
+            if max_height and not 0 < int(data.get("height") or 0) <= max_height:
+                continue
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        return video
+    return None
+
+
+# ---------------------------------------------------------------- 选片 + 下载
+
+
+def resolve_video(song: str, args, budget: kp.ApiBudget):
+    """返回 (video_path, source_url, 是否用了选片调用)。"""
+    if args.video:
+        v = Path(args.video).expanduser()
+        if not v.exists():
+            raise kp.fail("--video 指定的文件不存在：%s" % v)
+        return v, args.source or "", False
+
+    hit = find_cached_video(Path(args.cache_downloads), song, args.max_height)
+    if hit:
+        kp.log("[缓存] 命中本地视频，跳过搜索与下载：%s" % hit.name)
+        side = hit.with_name(hit.name + ".source.json")
+        url = ""
+        if side.exists():
+            try:
+                url = json.loads(side.read_text(encoding="utf-8")).get("url") or ""
+            except Exception:
+                url = ""
+        if url:
+            kp.log("[缓存] 从 sidecar 还原原片链接：%s" % url)
+        return hit, args.source or url, False
+
+    kp.emit("search", "yt-dlp 搜索候选（%d 条）" % args.search_count)
+    cands = kp.search_candidates(song, args.search_count, args.proxy, args.cookies_from_browser)
+    cands = kp.filter_candidates(cands, args.min_duration, args.max_duration)
+    if len(cands) > 1 and not args.offline_text:
+        best, _pick_idx = kp.pick_official_mv(song, cands, budget, args.cache_dir)
+        used_pick = True
+    else:
+        best = cands[0]
+        used_pick = False
+    kp.log("[选片] %s（%s｜%s）" % (best["title"][:60], best["channel"][:20], kp.fmt_mmss(best.get("duration") or 0)))
+    dest = Path(args.cache_downloads)
+    dest.mkdir(parents=True, exist_ok=True)
+    video = kp.download_mv(best, dest, args.proxy, args.cookies_from_browser,
+                           getattr(args, "max_height", 1080))
+    try:
+        ffprobe = kp.require_tool("ffprobe", "FFPROBE_BIN", "请安装 ffprobe")
+        height = kp.run_cmd([ffprobe, "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "stream=height", "-of", "csv=p=0", str(video)],
+                            echo=False).stdout.strip()
+        kp.write_song_cache(Path(str(video) + ".source.json"), song, {
+            "url": best["url"], "title": best.get("title") or "", "id": best.get("id") or "",
+            "height": int(height),
+        })
+    except (kp.KtvError, OSError, ValueError) as exc:
+        kp.log("视频缓存身份写入失败：%s" % exc, "警告")
+    return video, args.source or best.get("url") or "", used_pick
+
+
+# ---------------------------------------------------------------- 单首
+
+
+META_SYSTEM = (
+    "你是 B 站 UP 主，为 KTV 逐字扫色字幕视频写投稿元数据。"
+    "严格只输出一行：[META] 标题 | 标签1,标签2,标签3,标签4,标签5 | 简介。"
+    "标题不超过 40 字，不能包含 KTV/KTV字幕/KTV版 等重复后缀，不能有残缺括号；"
+    "标签 10 个以内、逗号分隔、以内容与作品名为主；简介三句话：内容一句、制作工具与素材出处一句、AI 声明一句。"
+    "工具只能写：自制逐字扫色字幕工具（Python + ffmpeg），"
+    "严禁编造 Aegisub、Premiere 等没有实际使用的软件名。"
+)
+
+
+def compose_meta(song: str, source_title: str, budget, cache_dir):
+    """第 2 次 DeepSeek 调用：生成干净的 B 站标题/标签/简介。失败返回 {}。"""
+    if budget.calls >= MAX_API_CALLS:
+        return {}
+    user = "歌曲：%s\n原视频标题：%s" % (song, (source_title or "")[:120])
+    try:
+        text = kp.deepseek_chat(
+            budget=budget,
+            messages=[{"role": "system", "content": META_SYSTEM}, {"role": "user", "content": user}],
+            max_tokens=320,
+            tag="auto_meta",
+            cache_dir=cache_dir,
+            temperature=0.0,
+        )
+    except Exception as exc:  # 模型挂了不阻塞出片
+        kp.log("[警告] 文案生成失败（%s），回退本地模板" % exc, "警告")
+        return {}
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    line = re.sub(r"^\[META\]\s*", "", line, flags=re.I)
+    parts = [x.strip() for x in line.split("|")]
+    if len(parts) < 2:
+        return {}
+    title = sanitize_title(parts[0], 60)
+    tags = [t.strip() for t in re.split(r"[,，、]", parts[1]) if t.strip()][:10]
+    desc = parts[2] if len(parts) > 2 else ""
+    return {"title": title, "tags": tags, "desc": desc}
+
+
+def run_song(song: str, args) -> dict:
+    t0 = time.time()
+    args.song = song
+    budget = kp.ApiBudget(limit=MAX_API_CALLS)
+
+    video, source_url, _ = resolve_video(song, args, budget)
+
+    # 每首歌独立子目录：work/source/lyrics 缓存互不干扰（同 outdir 连跑多首不会串歌）
+    outdir = Path(args.outdir).expanduser() / safe_name(song, 40)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    argv = [song, "--video", str(video), "--outdir", str(outdir)]
+    argv += ["--mode", args.mode, "--asr-model", args.asr_model]
+    if args.language:
+        argv += ["--language", args.language]
+    if args.ass_only:
+        argv.append("--ass-only")
+    if args.separate_vocals:
+        argv += ["--separate-vocals"]
+    if args.proxy:
+        argv += ["--proxy", args.proxy]
+    if args.cookies_from_browser:
+        argv += ["--cookies-from-browser", args.cookies_from_browser]
+    if args.lyrics_source != "auto":
+        argv += ["--lyrics-source", args.lyrics_source]
+    if args.offline_text:
+        argv += ["--offline-text"]
+    if args.font:
+        argv += ["--font", args.font]
+    if args.crf is not None:
+        argv += ["--crf", str(args.crf)]
+    if getattr(args, "max_height", 1080) != 1080:
+        argv += ["--max-height", str(args.max_height)]
+    if source_url:
+        argv += ["--source", source_url]
+    if getattr(args, "copyright", 0):
+        argv += ["--copyright", str(args.copyright)]
+    argv += ["--dtime", str(args.delay_hours)]
+
+    ns = kp.build_parser().parse_args(argv)
+
+    summary = kp.pipeline(ns, budget=budget)
+
+    if args.ass_only:
+        return summary
+    base_meta = dict(summary.get("bilibili_meta") or {})
+    gen = None if args.offline_text else compose_meta(song, base_meta.get("title") or song, budget, args.cache_dir)
+    if gen:
+        base_meta["title"] = gen.get("title") or base_meta.get("title")
+        if gen.get("tags"):
+            base_meta["tags"] = gen["tags"]
+        if gen.get("desc"):
+            base_meta["desc"] = gen["desc"]
+
+    tokens = {
+        "prompt": budget.prompt_tokens,
+        "completion": budget.completion_tokens,
+        "cache_hit": budget.cache_hit_tokens,
+        "calls": budget.calls,
+    }
+
+    # ---- 统一命名：{安全歌名}_KTV.mp4 / {安全歌名}_cover.jpg
+    title = sanitize_title(base_meta.get("title") or song)
+    display = args.title_hint or song
+    stem = safe_name(sanitize_title(display) or song, 60)
+    final_mp4 = Path(summary["output"]).with_name("%s_KTV.mp4" % stem)
+    src_mp4 = Path(summary["output"])
+    if src_mp4 != final_mp4:
+        if final_mp4.exists():
+            final_mp4.unlink()
+        src_mp4.replace(final_mp4)
+    cover_src = Path(summary.get("cover") or "") if summary.get("cover") else None
+    final_cover = final_mp4.with_name("%s_cover.jpg" % stem)
+    if cover_src and cover_src.exists():
+        if final_cover.exists():
+            final_cover.unlink()
+        cover_src.replace(final_cover)
+    else:
+        final_cover = None
+
+    meta = dict(base_meta)
+    meta["title"] = title or song
+
+    upload_result = {"uploaded": False, "reason": "dry-run（未加 --upload）"}
+    if args.upload:
+        kp.emit("upload", "biliup 投稿（%s，延时 %d 小时）" % ("转载" if source_url else "自制", args.delay_hours))
+        upload_result = kp.upload_to_bilibili(
+            final_mp4,
+            final_cover,
+            meta,
+            source_url=source_url or summary.get("source") or "",
+            tid=args.tid,
+            dtime=args.delay_hours,
+            cookie=args.biliup_cookie,
+            dry_run=False,
+            copyright=args.copyright,
+        )
+    else:
+        upload_result = kp.upload_to_bilibili(
+            final_mp4,
+            final_cover,
+            meta,
+            source_url=source_url or summary.get("source") or "",
+            tid=args.tid,
+            dtime=args.delay_hours,
+            cookie=args.biliup_cookie,
+            dry_run=True,
+            copyright=args.copyright,
+        )
+
+    return {
+        "ok": True,
+        "song": song,
+        "video_src": str(video),
+        "output": str(final_mp4),
+        "ass": summary.get("ass"),
+        "cover": str(final_cover) if final_cover else "",
+        "title": meta["title"],
+        "tags": meta.get("tags") or [],
+        "desc": meta.get("desc") or "",
+        "source": source_url or summary.get("source") or "",
+        "lines": summary.get("lines"),
+        "alignment": summary.get("alignment"),
+        "tail_stats": summary.get("tail_stats"),
+        "elapsed_sec": round(time.time() - t0, 1),
+        "api": tokens,
+        "upload": upload_result,
+    }
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="全自动 KTV 流水线：歌名 → 出片 → 封面 → 投稿")
+    p.add_argument("song", nargs="?", default="", help="歌名（批量模式可省略）")
+    input_type = p.add_mutually_exclusive_group()
+    input_type.add_argument("--batch", default="", help="歌单文件：每行一首歌名（# 开头为注释）")
+    input_type.add_argument("--video", default="", help="本地视频：给了就跳过搜索、下载与选片调用")
+    p.add_argument("--ass-only", action="store_true", help="只生成并校验 ASS")
+    p.add_argument("--source", default="", help="转载来源链接（默认取选中的 MV url）")
+    p.add_argument("--title-hint", default="", help="用于输出文件名与标题的歌名提示")
+    p.add_argument("--outdir", default=str(HERE / "output"))
+    p.add_argument("--cache-dir", default=str(HERE / ".ktv_cache"))
+    p.add_argument("--cache-downloads", default=str(DEFAULT_CACHE))
+    p.add_argument("--proxy", default="")
+    p.add_argument("--cookies-from-browser", default="")
+    p.add_argument("--max-height", type=kp.nonnegative_int, default=1080,
+                   help="yt-dlp 最大分辨率高度（默认 1080；4K 传 2160，0=不限）")
+    p.add_argument("--search-count", type=int, default=5)
+    p.add_argument("--min-duration", type=float, default=60.0)
+    p.add_argument("--max-duration", type=float, default=600.0)
+    p.add_argument("--mode", default="roll")
+    p.add_argument("--asr-model", default="medium")
+    p.add_argument("--language", default="", help="歌词语言，如 ja / zh / en；默认自动识别")
+    p.add_argument("--separate-vocals", action="store_true", default=True)
+    p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false")
+    p.add_argument("--lyrics-source", default="auto", choices=["auto", "lrc", "asr"])
+    p.add_argument("--offline-text", action="store_true")
+    p.add_argument("--font", default="SimHei")
+    p.add_argument("--crf", type=int, default=None)
+    p.add_argument("--upload", action="store_true", help="真的投稿（不加就是 dry-run）")
+    p.add_argument("--delay-hours", "--dtime", type=kp.nonnegative_int, default=3)
+    p.add_argument("--tid", type=int, default=130)
+    p.add_argument("--copyright", type=int, default=0, choices=[0, 1, 2],
+                   help="0=自动（有 --source → 转载2，否则自制1）、1=自制、2=转载")
+    p.add_argument("--biliup-cookie", default=str(HERE / "cookies.json") if (HERE / "cookies.json").exists() else "")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    kp._fix_console()
+
+    songs = []
+    if args.batch:
+        for line in Path(args.batch).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                songs.append(line)
+    elif args.song:
+        songs.append(args.song)
+    elif not args.video:
+        print("用法：python auto_ktv.py \"歌名\" [--upload]  或  --batch songs.txt  或  --video x.mp4")
+        return 2
+    else:
+        songs.append(args.title_hint or Path(args.video).stem)
+
+    if args.batch:
+        args.batch_mode = True
+        if not args.title_hint:
+            pass
+    else:
+        args.batch_mode = False
+
+    failures = []
+    results = []
+    for idx, song in enumerate(songs, 1):
+        kp.log("======== [%d/%d] %s ========" % (idx, len(songs), song))
+        try:
+            summary = run_song(song, args)
+            results.append(summary)
+            if args.ass_only:
+                print("【ASS】%s" % summary["ass"])
+                continue
+            print("\n【成品】%s" % summary["output"])
+            print("【封面】%s" % summary["cover"])
+            print("【标题】%s" % summary["title"])
+            print("【标签】%s" % "、".join(summary["tags"]))
+            print("【简介】%s" % summary["desc"])
+            api = summary["api"]
+            print("【API】调用 %d 次 | prompt=%d completion=%d cache_hit=%d"
+                  % (api["calls"], api["prompt"], api["completion"], api["cache_hit"]))
+            up = summary["upload"]
+            if up.get("cmd"):
+                print("【命令】%s" % " ".join(up["cmd"]))
+            print("【状态】%s" % ("已投稿" if up.get("uploaded") else ("dry-run（未真正投稿）" if up.get("dry_run") else up.get("reason", ""))))
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # 单首失败不中断队列
+            kp.log("[失败] %s：%s" % (song, exc), "错误")
+            traceback.print_exc()
+            failures.append({"song": song, "error": str(exc)})
+
+    if failures:
+        log_path = Path(args.outdir) / "failures.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            for f in failures:
+                fh.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), f["song"], f["error"]))
+        kp.log("[汇总] %d 首成功，%d 首失败（详见 %s）" % (len(results), len(failures), log_path), "警告")
+        return 1
+    kp.log("[汇总] 全部 %d 首完成" % len(results))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

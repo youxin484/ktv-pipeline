@@ -1,0 +1,34 @@
+# 凭据 / 登录态
+cookies.json
+key.txt
+.env
+*.key
+
+# 缓存与中间产物
+.ktv_cache/
+.tmpcheck/
+stress/
+__pycache__/
+*.pyc
+*.pyo
+
+# 生成物（成片、封面、字幕工程）
+output/
+*.ass
+*.mp4
+*.wav
+*.jpg
+*.png
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 第三方二进制（biliup.exe 11MB，按需自行下载）
+bin/*.exe
+
+# 临时脚本
+*.bak
+*.log

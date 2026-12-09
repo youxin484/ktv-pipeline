@@ -1,0 +1,30 @@
+# ============================================================
+# ktv_pipeline 的 Python 依赖
+# 安装：python -m pip install -r requirements.txt
+#
+# 说明：
+#   * ffmpeg / ffprobe 和 biliup 是外部可执行文件，不在 pip 里，见 README。
+#   * torch 请先按自己的显卡装对应版本（CUDA 版更快，CPU 版也能跑）：
+#       CUDA 12.8： pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+#       CPU：      pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+#     Torch 与 TorchAudio 必须使用配套的版本及 CPU/CUDA 构建。
+#   * DeepSeek 走标准库 urllib，不需要 openai SDK。
+# ============================================================
+
+# 本地语音识别与备用强制对齐
+stable-ts>=2.19.0
+pykakasi>=3.2.0        # 日语罗马音与假名注音
+pypinyin>=0.55.0       # 中文无声调拼音
+
+# 多语种 MMS_FA + CTC 强制对齐
+torch>=2.8.0
+torchaudio>=2.8.0
+
+# MMS_FA 对齐使用纯人声
+demucs>=4.0.1
+
+# MV 搜索与下载
+yt-dlp>=2024.8.6
+
+# 进度与人类可读的时间格式（demucs 也会用到 tqdm）
+tqdm>=4.66.0
