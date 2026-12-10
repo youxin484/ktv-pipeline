@@ -6,6 +6,7 @@ key.txt
 
 # 缓存与中间产物
 .ktv_cache/
+.pytest_cache/
 .tmpcheck/
 stress/
 __pycache__/

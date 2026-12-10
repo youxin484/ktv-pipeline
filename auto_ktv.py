@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -53,7 +54,18 @@ def sanitize_title(text: str, limit: int = 80) -> str:
 def safe_name(text: str, limit: int = 60) -> str:
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", text or "").strip(" ._")
     s = re.sub(r"_{2,}", "_", s)
-    return (s or "ktv")[:limit]
+    s = s or "ktv"
+    return s[:limit] if limit and limit > 0 else s
+
+
+def safe_dir_name(text: str, limit: int = 40) -> str:
+    """生成安全的单首子目录名；超过 limit 截断时附加 6 位短哈希防同前缀碰撞。"""
+    full = safe_name(text, limit=0)
+    if len(full) <= limit:
+        return full
+    digest = hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:6]
+    prefix = full[: max(1, limit - 7)].rstrip(" ._") or "ktv"
+    return f"{prefix}_{digest}"
 
 
 def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0):
@@ -168,23 +180,28 @@ def compose_meta(song: str, source_title: str, budget, cache_dir):
 
 def run_song(song: str, args) -> dict:
     t0 = time.time()
+    args = argparse.Namespace(**vars(args))
     args.song = song
     budget = kp.ApiBudget(limit=MAX_API_CALLS)
 
     video, source_url, _ = resolve_video(song, args, budget)
 
     # 每首歌独立子目录：work/source/lyrics 缓存互不干扰（同 outdir 连跑多首不会串歌）
-    outdir = Path(args.outdir).expanduser() / safe_name(song, 40)
+    outdir = Path(args.outdir).expanduser() / safe_dir_name(song, 40)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    argv = [song, "--video", str(video), "--outdir", str(outdir)]
+    argv = ["--video", str(video), "--outdir", str(outdir)]
     argv += ["--mode", args.mode, "--asr-model", args.asr_model]
     if args.language:
         argv += ["--language", args.language]
     if args.ass_only:
         argv.append("--ass-only")
     if args.separate_vocals:
-        argv += ["--separate-vocals"]
+        argv.append("--separate-vocals")
+    else:
+        argv.append("--no-separate-vocals")
+    if args.cache_dir:
+        argv += ["--cache-dir", str(args.cache_dir)]
     if args.proxy:
         argv += ["--proxy", args.proxy]
     if args.cookies_from_browser:
@@ -204,6 +221,7 @@ def run_song(song: str, args) -> dict:
     if getattr(args, "copyright", 0):
         argv += ["--copyright", str(args.copyright)]
     argv += ["--dtime", str(args.delay_hours)]
+    argv += ["--", song]
 
     ns = kp.build_parser().parse_args(argv)
 
@@ -250,13 +268,17 @@ def run_song(song: str, args) -> dict:
     meta["title"] = title or song
 
     upload_result = {"uploaded": False, "reason": "dry-run（未加 --upload）"}
+    resolved_source = source_url or summary.get("source") or ""
+    effective_kind = args.copyright if args.copyright in (1, 2) else (2 if resolved_source else 1)
+    if effective_kind == 2 and not resolved_source:
+        effective_kind = 1
     if args.upload:
-        kp.emit("upload", "biliup 投稿（%s，延时 %d 小时）" % ("转载" if source_url else "自制", args.delay_hours))
+        kp.emit("upload", "biliup 投稿（%s，延时 %d 小时）" % ("转载" if effective_kind == 2 else "自制", args.delay_hours))
         upload_result = kp.upload_to_bilibili(
             final_mp4,
             final_cover,
             meta,
-            source_url=source_url or summary.get("source") or "",
+            source_url=resolved_source,
             tid=args.tid,
             dtime=args.delay_hours,
             cookie=args.biliup_cookie,
@@ -268,7 +290,7 @@ def run_song(song: str, args) -> dict:
             final_mp4,
             final_cover,
             meta,
-            source_url=source_url or summary.get("source") or "",
+            source_url=resolved_source,
             tid=args.tid,
             dtime=args.delay_hours,
             cookie=args.biliup_cookie,
@@ -332,7 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tid", type=int, default=130)
     p.add_argument("--copyright", type=int, default=0, choices=[0, 1, 2],
                    help="0=自动（有 --source → 转载2，否则自制1）、1=自制、2=转载")
-    p.add_argument("--biliup-cookie", default=str(HERE / "cookies.json") if (HERE / "cookies.json").exists() else "")
+    p.add_argument("--biliup-cookie", default=kp.default_biliup_cookie(),
+                   help="biliup 的 cookie 文件（默认取 BILIUP_COOKIE 环境变量或项目根目录 cookies.json）")
     return p
 
 
@@ -355,14 +378,14 @@ def main(argv=None) -> int:
         songs.append(args.title_hint or Path(args.video).stem)
 
     if args.batch:
-        args.batch_mode = True
-        if not args.title_hint:
-            pass
-    else:
-        args.batch_mode = False
+        if args.title_hint or args.source:
+            kp.log("[提示] 批量模式已忽略全局 --title-hint / --source，避免多首歌复用同一标题或来源", "提示")
+            args.title_hint = ""
+            args.source = ""
 
     failures = []
     results = []
+    log_path = Path(args.outdir) / "failures.log"
     for idx, song in enumerate(songs, 1):
         kp.log("======== [%d/%d] %s ========" % (idx, len(songs), song))
         try:
@@ -385,17 +408,21 @@ def main(argv=None) -> int:
             print("【状态】%s" % ("已投稿" if up.get("uploaded") else ("dry-run（未真正投稿）" if up.get("dry_run") else up.get("reason", ""))))
         except KeyboardInterrupt:
             raise
-        except Exception as exc:  # 单首失败不中断队列
-            kp.log("[失败] %s：%s" % (song, exc), "错误")
+        except (Exception, SystemExit) as exc:  # 单首失败不中断队列
+            err_msg = f"SystemExit({exc.code})" if isinstance(exc, SystemExit) else str(exc)
+            kp.log("[失败] %s：%s" % (song, err_msg), "错误")
             traceback.print_exc()
-            failures.append({"song": song, "error": str(exc)})
+            failures.append({"song": song, "error": err_msg})
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), song, err_msg))
+            except OSError:
+                pass
+        finally:
+            kp.release_cuda_memory()
 
     if failures:
-        log_path = Path(args.outdir) / "failures.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as fh:
-            for f in failures:
-                fh.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), f["song"], f["error"]))
         kp.log("[汇总] %d 首成功，%d 首失败（详见 %s）" % (len(results), len(failures), log_path), "警告")
         return 1
     kp.log("[汇总] 全部 %d 首完成" % len(results))

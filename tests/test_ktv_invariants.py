@@ -489,3 +489,157 @@ def test_auto_shares_one_api_budget_with_alignment(monkeypatch, tmp_path):
     monkeypatch.setattr(auto_ktv, "resolve_video", resolve)
     monkeypatch.setattr(ktv, "pipeline", pipeline)
     assert auto_ktv.run_song("Song", args)["api_calls"] == 2
+
+
+@pytest.mark.parametrize(("lang", "text", "expected"), [
+    ("ja", "1, 2, 3", "ichinisan"),
+    ("zh", "1 2 3", "yiersan"),
+    ("en", "1, 2, 3", "onetwothree"),
+    ("en", "I got 99 problems", "igotninenineproblems"),
+])
+def test_numeric_lines_produce_ctc_tokens_across_languages(lang, text, expected):
+    readings, groups, _ = ja_ctc.tokenize_line(text, lang, VOCAB)
+    actual = "".join(LETTERS[token] for group in groups for mora in group for token in mora)
+    assert actual == expected
+    assert readings
+
+
+@pytest.mark.parametrize("style", ["KTV_MAIN", "KTV_TRANS", "KTV_NEXT"])
+def test_ass_invariants_reject_non_roll_track_overlaps_and_bad_ruby(style):
+    entries = [entry("One", 1, 2), entry("Two", 2, 3)]
+    ass = (ktv._dialogue(2, 1, 2.3, style, r"{\kf100}One") + "\n"
+           + ktv._dialogue(2, 2, 3, style, r"{\kf100}Two"))
+    with pytest.raises(ktv.KtvError, match=f"{style} 同轨"):
+        ktv.validate_ass_invariants(entries, ass)
+
+    bad_ruby = (ktv._dialogue(2, 1, 2, "KTV_UP", r"{\kf100}One") + "\n"
+                + ktv._dialogue(3, 1, 2, "KTV_RUBY", r"{\1c&HFFFFFF&\2c&HFFFFFF&}かな"))
+    with pytest.raises(ktv.KtvError, match="KTV_RUBY"):
+        ktv.validate_ass_invariants([entries[0]], bad_ruby)
+
+    oob_ruby = (ktv._dialogue(2, 1, 2, "KTV_UP", r"{\kf100}One") + "\n"
+                + ktv._dialogue(3, 1, 2, "KTV_RUBY", r"{\an2\pos(2500,500)}{\1c&HFFFFFF&\2c&HFFFFFF&}かな"))
+    with pytest.raises(ktv.KtvError, match="坐标越界"):
+        ktv.validate_ass_invariants([entries[0]], oob_ruby)
+
+
+def test_bilingual_ruby_starts_at_preview_start():
+    cue = entry("夢中", 5.0, 6.5)
+    cue["trans"] = "沉迷"
+    cue["ruby_tokens"] = ktv.ruby_tokens("夢中")
+    ass = render([cue], mode="bilingual")
+    ktv.validate_ass_invariants([cue], ass)
+    ruby_lines = [line for line in ass.splitlines() if ",KTV_RUBY," in line]
+    if ruby_lines:
+        assert ruby_lines[0].split(",", 9)[1] == ktv.fmt_ass_time(cue["appear_start"])
+
+
+def test_dry_run_upload_runs_without_upload_flag(monkeypatch, tmp_path):
+    video = tmp_path / "movie.mp4"
+    video.touch()
+    work, _ = ktv.prepare_dirs(tmp_path)
+    ktv.write_song_cache(work / "lyrics_source.json", "song", {"language": "fr", "lines": ["Bonjour"]})
+    args = ktv.build_parser().parse_args([
+        "--video", str(video), "--outdir", str(tmp_path),
+        "--offline-text", "--asr-device", "cpu", "--dry-run-upload", "--", "song",
+    ])
+    monkeypatch.setattr(ktv, "require_tool", lambda *a: "")
+    monkeypatch.setattr(ktv, "probe_duration", lambda *a: 10)
+    monkeypatch.setattr(ktv, "extract_wav", lambda *a: None)
+    monkeypatch.setattr(ktv, "load_asr", lambda *a: object())
+    monkeypatch.setattr(ktv, "entries_from_align", lambda *a: [entry("Bonjour", 2, 3)])
+    monkeypatch.setattr(ktv, "detect_nvenc", lambda *a: False)
+
+    def fake_render(ffmpeg, video_p, ass_p, out_p, **kw):
+        out_p.write_bytes(b"mp4")
+
+    monkeypatch.setattr(ktv, "render_video", fake_render)
+    monkeypatch.setattr(ktv, "extract_cover", lambda *a: False)
+    calls = []
+
+    def fake_upload(*a, **kw):
+        calls.append(kw["dry_run"])
+        return {"uploaded": False, "dry_run": kw["dry_run"], "cmd": ["biliup", "upload"]}
+
+    monkeypatch.setattr(ktv, "upload_to_bilibili", fake_upload)
+    res = ktv.pipeline(args)
+    assert calls == [True]
+    assert res["upload"]["dry_run"] is True
+
+
+def test_hyphen_song_cache_dir_and_batch_isolation(monkeypatch, tmp_path):
+    custom_cache = tmp_path / "my_cache"
+    args = auto_ktv.build_parser().parse_args([
+        "--outdir", str(tmp_path), "--cache-dir", str(custom_cache), "--ass-only", "--", "-ERROR",
+    ])
+    captured = {}
+
+    def fake_resolve(song, a, budget):
+        return tmp_path / "movie.mp4", "", False
+
+    def fake_pipeline(ns, *, budget):
+        captured["song"] = ns.song
+        captured["cache_dir"] = ns.cache_dir
+        captured["separate_vocals"] = ns.separate_vocals
+        return {"ok": True, "ass": str(tmp_path / "ktv.ass"), "api_calls": 0}
+
+    monkeypatch.setattr(auto_ktv, "resolve_video", fake_resolve)
+    monkeypatch.setattr(ktv, "pipeline", fake_pipeline)
+    assert auto_ktv.run_song("-ERROR", args)["ok"] is True
+    assert captured == {"song": "-ERROR", "cache_dir": str(custom_cache), "separate_vocals": True}
+
+    mcp_argv, _ = mcp_server.build_argv({"song": "-ERROR", "separate_vocals": False})
+    parsed = ktv.build_parser().parse_args(mcp_argv)
+    assert parsed.song == "-ERROR" and parsed.separate_vocals is False
+
+    prefix = "A" * 45
+    assert auto_ktv.safe_dir_name(prefix + "_1") != auto_ktv.safe_dir_name(prefix + "_2")
+
+    batch = tmp_path / "songs.txt"
+    batch.write_text("-ERROR\nGood Song\n", encoding="utf-8")
+    releases = []
+    monkeypatch.setattr(ktv, "release_cuda_memory", lambda: releases.append(1))
+
+    def flaky_run_song(song, a):
+        if song == "-ERROR":
+            raise RuntimeError("boom")
+        return {"ok": True, "ass": str(tmp_path / "ok.ass")}
+
+    monkeypatch.setattr(auto_ktv, "run_song", flaky_run_song)
+    rc = auto_ktv.main(["--batch", str(batch), "--outdir", str(tmp_path / "out"), "--ass-only"])
+    assert rc == 1
+    assert len(releases) == 2
+    assert "-ERROR\tboom" in (tmp_path / "out" / "failures.log").read_text(encoding="utf-8")
+
+
+def test_timing_from_words_preserves_whitespace_positions():
+    entries = ktv.timing_from_words(
+        [{"text": "hello world", "trans": ""}],
+        [("hello", 1.0, 1.5), ("world", 1.6, 2.0)],
+    )
+    assert entries is not None
+    assert len(entries[0]["chars"]) == len("hello world")
+    assert entries[0]["chars"][0] == (1.0, 1.5)
+    assert entries[0]["chars"][-1] == (1.6, 2.0)
+
+
+def test_transcribe_audio_oom_fallback_releases_cuda_and_uses_compat(monkeypatch):
+    events = []
+
+    class DummyGPUModel:
+        def cpu(self):
+            events.append("cpu")
+
+        def transcribe(self, path, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+    class DummyCPUModel:
+        def transcribe(self, path, word_timestamps=True, regroup=True, vad=True):
+            events.append(("fallback", path))
+            return "ok"
+
+    monkeypatch.setattr(ktv, "_cuda_available", lambda: True)
+    monkeypatch.setattr(ktv, "release_cuda_memory", lambda: events.append("release"))
+    monkeypatch.setattr(ktv, "load_asr", lambda name, dev: DummyCPUModel())
+    assert ktv.transcribe_audio(DummyGPUModel(), Path("a.wav"), None) == "ok"
+    assert events == ["cpu", "release", ("fallback", "a.wav")]

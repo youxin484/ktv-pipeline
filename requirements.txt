@@ -16,9 +16,12 @@ stable-ts>=2.19.0
 pykakasi>=3.2.0        # 日语罗马音与假名注音
 pypinyin>=0.55.0       # 中文无声调拼音
 
-# 多语种 MMS_FA + CTC 强制对齐
+# 多语种 MMS_FA + CTC 强制对齐（forced_align 在 2.9 计划移除，先锁 <2.9）
 torch>=2.8.0
-torchaudio>=2.8.0
+torchaudio>=2.8.0,<2.9
+
+# 注音排版与 libass 字体宽度标定
+Pillow>=10.0.0
 
 # MMS_FA 对齐使用纯人声
 demucs>=4.0.1

@@ -83,7 +83,7 @@ B 站登录（只做一次，扫码）：
 biliup login
 ```
 
-扫码成功后会写入 `bilibup.toml`（`biliup` 会打印保存位置）。之后 `--upload` 直接复用 cookie，不用再登录。
+扫码成功后会写入 `cookies.json`（`biliup` 会打印保存位置）。之后 `--upload` 直接复用 cookie，不用再登录。
 
 ---
 
@@ -128,8 +128,8 @@ python ktv_pipeline.py --video D:\MV\song.mp4 --dry-run-upload
 |---|---|---|
 | `--mode` | `roll` | 双轨轮流扫色；`next` 固定上行当前句、下行预览；`bilingual` 上行原词+下行译文；`alternating` 奇偶交错单轨 |
 | `--font` | `SimHei` | ASS 字体名。写 `Microsoft YaHei` 时 libass/fontconfig 会换成别的字体，注音位置靠 `font_scale` 标定兜底 |
+| `--font-size` | `68` | 原文字号（1080p 画布） |
 | `--furigana` | `auto` | 日语汉字注音：`auto` 检测到 ja 就加（本地 pykakasi，不耗 API）/ `off` / `on` 强制 |
-| `--font` / `--font-size` | `Microsoft YaHei` / `68` | 字幕字体、字号（1080p 画布） |
 | `--lead` | `1.2` | 每行提前显示的秒数（前奏预显） |
 | `--crf` | `18` | 画质，越小越清晰越大 |
 | `--video-encoder` | `auto` | `auto` 检测到 NVENC 就硬件编码，否则 `libx264` |
@@ -138,19 +138,19 @@ python ktv_pipeline.py --video D:\MV\song.mp4 --dry-run-upload
 | `--language` | 自动 | 强制语言，如 `ja` / `en` / `ko` |
 | `--proxy` / `--cookies-from-browser` | 空 | 下载 MV 需要代理 / 需要登录态时用 |
 
-产物位置：
+产物位置（`auto_ktv.py` 会按每首歌建立独立子目录 `output/<安全歌名>/`；直接跑 `ktv_pipeline.py` 则直接落在 `--outdir` 下）：
 
 ```
-output/
-  <歌名>_KTV.mp4        成品（字幕已烧进画面）
-  <歌名>_cover.jpg      封面帧
+output/<安全歌名>/        （直接跑 ktv_pipeline.py 时无这层子目录）
+  <歌名>_KTV.mp4          成品（字幕已烧进画面）
+  <歌名>_cover.jpg        封面帧
   work/
-    audio.wav           ASR 用的 16k 单声道
-    lyrics_raw.txt      ASR 原始断行（发给模型的输入）
-    lyrics_fixed.txt    模型修正后的歌词（或 ASR 原文）
-    entries_debug.json  最终显示、开唱、收尾和字级时间
-    meta.json           标题 / 标签 / 简介 / 来源
-    ktv.ass             逐字 ASS 字幕（可直接拿去别的工程用）
+    audio.wav             ASR 用的 16k 单声道
+    lyrics_raw.txt        ASR 原始断行（发给模型的输入）
+    lyrics_fixed.txt      模型修正后的歌词（或 ASR 原文）
+    entries_debug.json    最终显示、开唱、收尾和字级时间
+    meta.json             标题 / 标签 / 简介 / 来源
+    ktv.ass               逐字 ASS 字幕（可直接拿去别的工程用）
 ```
 
 > 想改字幕样式或时间轴，直接改 `work/ktv.ass` 后用 ffmpeg 重新压制即可，不需要再跑模型。
@@ -206,7 +206,7 @@ Claude Desktop / 其他支持 MCP 的客户端配置片段：
   "mcpServers": {
     "ktv-pipeline": {
       "command": "C:/Users/<你>/AppData/Local/Programs/Python/Python312/python.exe",
-      "args": ["F:/deepseek工作流/ktv-pipeline/mcp_server.py"],
+      "args": ["<项目目录>/mcp_server.py"],
       "env": { "DEEPSEEK_API_KEY": "sk-xxxxxxxx" }
     }
   }

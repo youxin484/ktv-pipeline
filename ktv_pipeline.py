@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import gc
 import hashlib
 import json
 import os
@@ -637,6 +638,18 @@ def _cuda_available() -> bool:
         return False
 
 
+def release_cuda_memory() -> None:
+    """主动触发 GC 并释放 PyTorch CUDA 缓存池，避免批处理或子进程（Demucs/NVENC）显存不足。"""
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def load_asr(model_name: str, device: str):
     try:
         import stable_whisper
@@ -702,13 +715,13 @@ def transcribe_audio(model, audio: Path, language):
         if "out of memory" in str(exc).lower() and _cuda_available():
             log("[警告] 显存不足，ASR 回退到 CPU（会明显变慢）", "警告")
             try:
-                import torch
-
-                torch.cuda.empty_cache()
+                if hasattr(model, "cpu"):
+                    model.cpu()
             except Exception:
                 pass
-            model = load_asr("small", "cpu")
-            return model.transcribe(str(audio), **kwargs)
+            release_cuda_memory()
+            fallback = load_asr("small", "cpu")
+            return call_with_compat(fallback.transcribe, str(audio), **kwargs)
         raise
 
 
@@ -890,41 +903,6 @@ def entries_from_segments(fixed, rough, words):
     return entries or None
 
 
-def entries_from_rough(fixed, rough, words):
-    """以 ASR 段落时间为主轴：文本用模型修正版，切分与时间全部对齐 ASR 段。"""
-    flat = "".join(re.sub(r"\s+", "", (f.get("text") or "")) for f in fixed)
-    if not flat or not rough:
-        return None
-    weights = [max(1, len(re.sub(r"\s+", "", r["text"]))) for r in rough]
-    pieces = split_text_to_weights(flat, weights)
-    entries = []
-    for i, r in enumerate(rough):
-        text = (pieces[i] or "").strip()
-        if not text:
-            continue
-        start, end = float(r["start"]), float(r["end"])
-        if end < start + 0.3:
-            end = start + 0.3
-        # 该时间窗内的 ASR 词用来做逐字时间，没有就按字均分
-        span_words = [w for w in words if w[1] >= start - 0.15 and w[2] <= end + 0.15]
-        chars = []
-        used = 0
-        for w in span_words:
-            cnt = len(re.sub(r"\s+", "", w[0] or ""))
-            if used >= len(text):
-                break
-            take = min(cnt, len(text) - used)
-            step = (float(w[2]) - float(w[1])) / max(1, take)
-            for k in range(take):
-                chars.append((float(w[1]) + step * k, float(w[1]) + step * (k + 1)))
-            used += take
-        if len(chars) < len(text):
-            fill = uniform_char_times(text[used:], start, end)
-            chars.extend(fill)
-        entries.append({"text": text, "trans": "", "start": start, "end": end, "chars": chars[: len(text)]})
-    return entries or None
-
-
 MAX_WORD_DUR = 2.2   # 单字最长扫色秒数（超过压到上限并记体检项）
 GAP_WARN = 1.0       # 字间空隙超过它记体检项
 FAST_WARN = 0.08     # 平均每字低于它 → 偏快
@@ -1033,45 +1011,6 @@ def report_timeline_health(issues):
         log("    " + item, "警告")
 
 
-def chars_from_words_by_time(text: str, start: float, end: float, words):
-    """按时间窗把 ASR 词块映射到句内字符：词块间保留原始起止，词块内按拍数细分。"""
-    if not words:
-        return None
-    inside = [w for w in words if float(w[1]) >= start - 0.25 and float(w[2]) <= end + 0.25]
-    if len(inside) < 2:
-        return None
-    cover = sum(max(0.05, float(w[2]) - float(w[1])) for w in inside)
-    if cover < (end - start) * 0.5:
-        return None
-    total_chars = sum(len(re.sub(r"\s+", "", w[0] or "")) for w in inside)
-    if total_chars <= 0:
-        return None
-    chars = []
-    used = 0
-    for w in inside:
-        cnt = len(re.sub(r"\s+", "", w[0] or ""))
-        if cnt <= 0:
-            continue
-        take = max(1, int(round(len(text) * cnt / total_chars)))
-        take = min(take, len(text) - used)
-        if take <= 0:
-            break
-        block = text[used: used + take]
-        wts = char_mora_weights(block)
-        tot = sum(wts) or 1.0
-        t = float(w[1])
-        dur = max(0.08, float(w[2]) - float(w[1]))
-        for wi in wts:
-            d = dur * wi / tot
-            chars.append((t, t + d))
-            t += d
-        used += take
-    if used < len(text):
-        t0 = chars[-1][1] if chars else start
-        chars.extend(weighted_char_times(text[used:], t0, end))
-    return chars[: len(text)]
-
-
 def timing_from_words(fixed, words):
     """用 ASR 词级时间给修正后的歌词行逐字定时。
 
@@ -1095,7 +1034,9 @@ def timing_from_words(fixed, words):
     entries = []
     cursor = 0
     for f in fixed:
-        target = re.sub(r"\s+", "", (f.get("text") or ""))
+        raw_text = f.get("text") or ""
+        non_ws = [idx for idx, ch in enumerate(raw_text) if not ch.isspace()]
+        target = "".join(raw_text[idx] for idx in non_ws)
         if not target:
             continue
         sm = difflib.SequenceMatcher(None, target, src_s[cursor:], autojunk=False)
@@ -1120,13 +1061,17 @@ def timing_from_words(fixed, words):
                 ctimes[i][1] = ctimes[i][0] + 0.02
         start = float(ctimes[0][0])
         end = max(float(ctimes[-1][1]), start + 0.3)
+        aligned_chars = [None] * len(raw_text)
+        for pos, (a, b) in zip(non_ws, ctimes):
+            aligned_chars[pos] = (a, b)
+        _fill_punct(aligned_chars)
         entries.append(
             {
-                "text": f["text"],
+                "text": raw_text,
                 "trans": f.get("trans", ""),
                 "start": start,
                 "end": end,
-                "chars": [(a, b) for a, b in ctimes],
+                "chars": aligned_chars,
             }
         )
         cursor = picked[-1] + 1
@@ -1611,7 +1556,6 @@ def char_mora_weights(text: str):
         kanji_cnt = len(orig) - kana_cnt
         if kanji_cnt:
             per = max(1.0, (total - kana_cnt) / kanji_cnt)
-            k = 0
             for i, ch in enumerate(orig):
                 is_kana = "\u3040" <= ch <= "\u30ff"
                 weights[pos + i] = 1.0 if is_kana else per
@@ -1668,32 +1612,6 @@ def _fill_punct(times):
     for i in range(len(times)):
         if times[i] is None:
             times[i] = (0.0, 0.0)
-
-
-def char_times_for_line(text: str, words, line_start: float, line_end: float):
-    """优先用逐词时间在词内均分字符；词数对不上就整行均分。"""
-    chars = list(text)
-    sig_pos = [i for i, ch in enumerate(chars) if ch.isalnum()]
-    if not sig_pos:
-        return None
-
-    if words and sum(_sig_count(w[0]) for w in words) == len(sig_pos):
-        times = [None] * len(chars)
-        p = 0
-        for word_text, w_start, w_end in words:
-            k = _sig_count(word_text)
-            if k <= 0:
-                continue
-            dur = max(0.0, w_end - w_start)
-            for j in range(k):
-                if p >= len(sig_pos):
-                    break
-                times[sig_pos[p]] = (w_start + dur * j / k, w_start + dur * (j + 1) / k)
-                p += 1
-        if p == len(sig_pos):
-            _fill_punct(times)
-            return times
-    return uniform_char_times(text, line_start, line_end)
 
 
 # -----------------------------------------------------------------------------
@@ -1939,36 +1857,6 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
     return lines, data
 
 
-def entries_from_lrc(rows, offset: float = 0.0, char_pad: float = 0.0, duration: float = 0.0):
-    """把 LRC 行转成 entries：文本用歌词原文，时间用 LRC 时间轴，逐字均分。"""
-    out = []
-    rows = sorted(rows)
-    if duration and duration > 5:
-        rows = [r for r in rows if r[0] < duration - 0.5]
-    # 同一秒里重复的行（LRC 常见：原文+译文成对）只保留第一条，避免两句挤在同一时刻
-    dedup = []
-    for t, text in rows:
-        if dedup and abs(t - dedup[-1][0]) < 0.05:
-            continue
-        dedup.append((t, text))
-    rows = dedup
-    for i, (t, text) in enumerate(rows):
-        start = max(0.0, t + offset)
-        nxt = rows[i + 1][0] + offset if i + 1 < len(rows) else start + max(2.0, len(text) * 0.35)
-        # 一行最长按每字 0.55s 估，避免 LRC 行跨到下一段造成"一小时一句"
-        end = max(start + 0.6, min(nxt, start + max(1.2, len(text) * 0.55)))
-        out.append(
-            {
-                "text": text,
-                "trans": "",
-                "start": start,
-                "end": end,
-                "chars": uniform_char_times(text, start, end),
-            }
-        )
-    return out
-
-
 def normalize_title(title: str, song: str = "") -> str:
     """标题里必须出现「KTV字幕」关键词（B 站搜索/分区识别都吃这个），缺失就补在末尾。"""
     title = (title or song or "").strip()
@@ -2161,8 +2049,16 @@ def validate_ass_invariants(entries, ass_text):
         h, m, s = timecode.split(":")
         return (int(h) * 60 + int(m)) * 6000 + round(float(s) * 100)
 
+    play_res_x, play_res_y = PLAY_RES_X, PLAY_RES_Y
+    if "[Script Info]" in ass_text:
+        mx = re.search(r"(?m)^PlayResX:\s*(\d+)\s*$", ass_text)
+        my = re.search(r"(?m)^PlayResY:\s*(\d+)\s*$", ass_text)
+        if not mx or not my or int(mx.group(1)) <= 0 or int(my.group(1)) <= 0:
+            raise fail("ASS 体检失败：缺少有效的 PlayResX / PlayResY 坐标定义")
+        play_res_x, play_res_y = int(mx.group(1)), int(my.group(1))
+
     count = 0
-    tracks = {"KTV_UP": [], "KTV_DOWN": []}
+    tracks = {"KTV_UP": [], "KTV_DOWN": [], "KTV_MAIN": [], "KTV_TRANS": [], "KTV_NEXT": []}
     for line in ass_text.splitlines():
         if not line.startswith("Dialogue: "):
             continue
@@ -2175,6 +2071,13 @@ def validate_ass_invariants(entries, ass_text):
         count += 1
         if not body.startswith("{\\"):
             raise fail(f"ASS 体检失败：{style} {start} 行首缺少覆盖标签")
+        if style == "KTV_RUBY":
+            pos_match = re.match(r"^\{\\an2\\pos\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)\}", body)
+            if not pos_match:
+                raise fail(f"ASS 体检失败：KTV_RUBY {start} 缺少统一的 \\an2\\pos 坐标锚点")
+            rx, ry = float(pos_match.group(1)), float(pos_match.group(2))
+            if not (0 <= rx <= play_res_x and 0 <= ry <= play_res_y):
+                raise fail(f"ASS 体检失败：KTV_RUBY {start} 注音坐标越界 ({rx:.0f},{ry:.0f})")
         spans = re.findall(r"(\{[^{}]*\})([^{}]*)", body)
         if "".join(tags + glyphs for tags, glyphs in spans) != body:
             raise fail(f"ASS 体检失败：{style} {start} 覆盖标签格式错误")
@@ -2188,7 +2091,7 @@ def validate_ass_invariants(entries, ass_text):
                 if silent_cs > 150:
                     raise fail(f"ASS 体检失败：{style} {start} 句内静默 \\k 超过 1.5 秒")
             if any(ch not in "▍❘" and not ass_unvoiced(ch) for ch in glyphs):
-                sung = sung or bool(re.search(r"\\kf[1-9]\d*(?:\\|})", tags))
+                sung = sung or bool(re.search(r"\\kf\d+(?:\\|})", tags))
                 silent_cs = 0
             if glyphs and not white_preview and not re.search(r"\\kf?\d+(?:\\|})", tags):
                 raise fail(f"ASS 体检失败：{style} {start} 字形缺少扫色标签：{glyphs}")
@@ -2207,24 +2110,6 @@ def validate_ass_invariants(entries, ass_text):
 
 
 _kakasi = None
-
-
-def furigana_reading(text: str) -> str:
-    """把一行日文转成平假名读音（本地 pykakasi，不花 API）。不可用时返回空串。"""
-    global _kakasi
-    if _kakasi is None:
-        try:
-            import pykakasi
-
-            _kakasi = pykakasi.kakasi()
-        except Exception:
-            _kakasi = False
-    if not _kakasi:
-        return ""
-    try:
-        return "".join(item.get("hira") or item.get("orig") or "" for item in _kakasi.convert(text)).strip()
-    except Exception:
-        return ""
 
 
 def ruby_tokens(text: str):
@@ -2267,17 +2152,19 @@ def ruby_tokens(text: str):
     return out
 
 
+_WIN_FONTS = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 _FONT_FILES = {
-    "microsoft yahei": r"C:\Windows\Fonts\msyh.ttc",
-    "微软雅黑": r"C:\Windows\Fonts\msyh.ttc",
-    "microsoft yahei ui": r"C:\Windows\Fonts\msyh.ttc",
-    "simhei": r"C:\Windows\Fonts\simhei.ttf",
-    "黑体": r"C:\Windows\Fonts\simhei.ttf",
-    "simsun": r"C:\Windows\Fonts\simsun.ttc",
-    "宋体": r"C:\Windows\Fonts\simsun.ttc",
-    "arial": r"C:\Windows\Fonts\arial.ttf",
+    "microsoft yahei": str(_WIN_FONTS / "msyh.ttc"),
+    "微软雅黑": str(_WIN_FONTS / "msyh.ttc"),
+    "microsoft yahei ui": str(_WIN_FONTS / "msyh.ttc"),
+    "simhei": str(_WIN_FONTS / "simhei.ttf"),
+    "黑体": str(_WIN_FONTS / "simhei.ttf"),
+    "simsun": str(_WIN_FONTS / "simsun.ttc"),
+    "宋体": str(_WIN_FONTS / "simsun.ttc"),
+    "arial": str(_WIN_FONTS / "arial.ttf"),
 }
 _pil_font_cache = {}
+_pil_font_warned = set()
 PLAY_RES_X, PLAY_RES_Y = 1920, 1080
 
 
@@ -2370,7 +2257,6 @@ def calibrate_font_scale(ffmpeg: str, font: str, font_size: int, cache_dir: Path
                 pass
 
 
-PREVIEW_LEAD = 10.0  # 下一段开唱前多少秒出现预读歌词
 COUNTDOWN_MIN_GAP = 10.0  # 旧规则（竖线仅段首）
 COUNTDOWN_GAP = 4.0       # 相邻句间隔≥它 或 首句起唱≥3.5s → 出 3-2-1 竖线
 COUNTDOWN_BEAT = 1.0      # 每根竖线 1 秒
@@ -2612,6 +2498,10 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
         big = _pil_font(font, main_px)
         small = _pil_font(font, ruby_px)
         if not big or not small:
+            warn_key = font.lower()
+            if warn_key not in _pil_font_warned:
+                _pil_font_warned.add(warn_key)
+                log("[警告] 无法用 Pillow 加载字体 %r，本次已跳过汉字注音（请确认已安装 Pillow 且字体在系统字体表内）" % font, "警告")
             return
         char_w = [_text_width(big, ch) for ch in text]
         total_w = (sum(char_w) + max(0, len(text) - 1)) * font_scale
@@ -2659,7 +2549,7 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
             lines.append(_dialogue(2, start, end, style, karaoke_text(text, chars, start, end, ctc=ctc)))
             track_end["KTV_MAIN"] = end
 
-            _emit_ruby(e, text, start, end)
+            _emit_ruby(e, text, appear_start, end)
 
             trans = (e.get("trans") or "").strip()
             if trans:
@@ -2854,6 +2744,14 @@ def extract_cover(ffmpeg: str, video: Path, out_jpg: Path, duration: float):
             check=False,
         )
     return out_jpg.exists() and out_jpg.stat().st_size > 0
+
+
+def default_biliup_cookie() -> str:
+    env = os.environ.get("BILIUP_COOKIE", "").strip()
+    if env:
+        return env
+    local = Path(__file__).resolve().parent / "cookies.json"
+    return str(local) if local.exists() else ""
 
 
 def find_biliup():
@@ -3125,6 +3023,7 @@ def pipeline(args, *, budget=None) -> dict:
             if missing:
                 log("英文重复句缺少足够词锚，使用本地 medium 复核人声")
                 model = None
+                release_cuda_memory()
                 try:
                     review_model = load_asr("medium", device)
                     reviewed = asr_anchor_words(transcribe_audio(review_model, vocals, lang_code))
@@ -3134,8 +3033,10 @@ def pipeline(args, *, budget=None) -> dict:
                     log(f"英文重复句复核失败，使用已有词锚：{exc}", "警告")
                 finally:
                     review_model = None
+                    release_cuda_memory()
             # Release Whisper weights before putting the acoustic model on GPU.
             model = None
+            release_cuda_memory()
             seams = detect_interlude_silences(vocals, min_len=0.10 if lang_code == "en" else 0.18)
             entries = align_lyrics(fixed, vocals, interludes, read_wav=read_wav_mono,
                                    device=device, log=log, language=lang_code, asr_words=anchors,
@@ -3169,6 +3070,8 @@ def pipeline(args, *, budget=None) -> dict:
                 entries = timing_from_words(fixed, asr_words)
         if not entries:
             raise fail("歌词时间轴构建失败（本地对齐与 ASR 均无结果），请换 --asr-model 或加 --separate-vocals")
+        model = None
+        release_cuda_memory()
 
     entries = trim_tail_silence(entries, asr_audio)
     tail_stats = None
@@ -3287,8 +3190,6 @@ def pipeline(args, *, budget=None) -> dict:
     nvenc = detect_nvenc(ffmpeg) if args.video_encoder == "auto" else args.video_encoder == "nvenc"
     if args.video_encoder == "auto":
         log("编码器：%s" % ("h264_nvenc（GPU 硬编）" if nvenc else "libx264（CPU 软编，自动回退）"))
-    if args.video_encoder == "nvenc":
-        nvenc = True
 
     out_mp4 = base / ("%s_KTV.mp4" % slugify(meta.get("title") or song))
     emit("render", "压制成品（ass 滤镜 + %s）" % ("nvenc" if nvenc else "libx264"))
@@ -3302,8 +3203,12 @@ def pipeline(args, *, budget=None) -> dict:
         cover = None
 
     upload_result = {"uploaded": False, "reason": "未加 --upload，默认不上传"}
-    if args.upload:
-        emit("upload", "上传 B 站（转载/自制按是否有原 MV 链接自动判断，定时 %d 小时后发布）" % max(0, args.dtime))
+    if args.upload or args.dry_run_upload:
+        dry_run = bool(args.dry_run_upload or not args.upload)
+        if dry_run:
+            emit("upload", "上传演练（仅打印 biliup 命令，不真正上传）")
+        else:
+            emit("upload", "上传 B 站（转载/自制按是否有原 MV 链接自动判断，定时 %d 小时后发布）" % max(0, args.dtime))
         upload_result = upload_to_bilibili(
             out_mp4,
             cover,
@@ -3312,7 +3217,7 @@ def pipeline(args, *, budget=None) -> dict:
             tid=args.tid,
             dtime=args.dtime,
             cookie=args.biliup_cookie,
-            dry_run=args.dry_run_upload,
+            dry_run=dry_run,
             copyright=getattr(args, "copyright", 0),
         )
 
@@ -3435,6 +3340,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--video-encoder", choices=["auto", "nvenc", "x264"], default="auto",
                    help="auto=有 NVENC 就用，否则回退 libx264")
     p.add_argument("--separate-vocals", action="store_true", help="先用 Demucs 分离人声再识别（MMS_FA 始终使用分离后的人声）")
+    p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false",
+                   help="跳过 ASR 前的 Demucs 人声分离")
     p.add_argument("--asr-model", default="medium", help="Whisper 模型：tiny/base/small/medium/large-v3")
     p.add_argument("--asr-device", choices=["auto", "cpu"], default="auto", help="auto=有 CUDA 用 GPU")
     p.add_argument("--language", default="", help="歌词语言（如 ja/zh/en），留空自动检测")
@@ -3447,14 +3354,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cookies-from-browser", default="", help="yt-dlp 读取浏览器 Cookie，如 chrome/edge/firefox")
     p.add_argument("--lyrics-source", choices=["auto", "lrc", "asr"], default="auto",
                    help="歌词文本来源：lrc=lrclib 纯文本；asr=语音识别；auto=优先 lrclib，失败退回 ASR。时间轴来自本地对齐")
-    p.add_argument("--energy-align", action="store_true",
-                   help="用音量包络把每句起收吸到人声（实验性；未做人声分离时容易吸到伴奏，默认关）")
     p.add_argument("--strict-vad", action="store_true",
                    help="收紧人声过滤（vad_threshold=0.5 / only_voice_freq / suppress_silence / min_word_dur=0.08）；默认关闭以保持旧时间轴")
     p.add_argument("--offset", type=float, default=0.0,
                    help="全局时间偏移（秒），负数=字幕整体提前；默认 0 不做补偿，需要治慢半拍时再显式给负值")
-    p.add_argument("--lrc-offset", type=float, default=0.0,
-                   help="LRC 时间整体偏移（秒，正数=歌词往后推）。MV 前奏比录音室版长时用它校准")
     p.add_argument("--offline-text", action="store_true", help="完全不调用模型：歌词=ASR原文、元数据=本地生成")
     p.add_argument("--cache-dir", default=str(Path(__file__).with_name(".ktv_cache")),
                    help="模型响应缓存目录（命中则不重复消耗 token）")
@@ -3465,8 +3368,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="0=自动（有来源→转载2，否则自制1）、1=自制、2=转载")
     p.add_argument("--tid", type=int, default=130, help="B 站分区 id（130=音乐）")
     p.add_argument("--dtime", type=nonnegative_int, default=3, help="定时发布（小时，0=立即）")
-    p.add_argument("--biliup-cookie", default=os.environ.get("BILIUP_COOKIE", ""),
-                   help="biliup 的 cookie 文件（默认取环境变量 BILIUP_COOKIE）")
+    p.add_argument("--biliup-cookie", default=default_biliup_cookie(),
+                   help="biliup 的 cookie 文件（默认取 BILIUP_COOKIE 环境变量或项目根目录 cookies.json）")
     p.add_argument("--self-test", action="store_true", help="不联网自检：生成测试视频并压制两种模式")
     p.add_argument("--version", action="version", version="ktv_pipeline %s" % VERSION)
     return p

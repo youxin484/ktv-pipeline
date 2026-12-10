@@ -1,6 +1,7 @@
 """Multilingual MMS_FA alignment with independent acoustic windows."""
 
 import difflib
+import gc
 import math
 import re
 import unicodedata
@@ -18,6 +19,10 @@ STALL_SECONDS = 1.5
 JA_LETTER_NAMES = dict(zip(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "ee bii shii dii ii efu jii eichi ai jee kee eru emu en oo pii kyuu aaru esu tii yuu bui daburyuu ekkusu wai zetto".split(),
+))
+EN_DIGIT_WORDS = dict(zip(
+    "0123456789",
+    "zero one two three four five six seven eight nine".split(),
 ))
 
 
@@ -137,8 +142,9 @@ def reading_tokens(readings, convert, vocab, surface=""):
 
 def tokenize_line(text, language, vocab, convert=None):
     """Keep original glyph indexes even when a glyph emits several CTC tokens."""
+    translated = text.translate(NUMERALS)
     if KANA.search(text) or (language == "ja" and (
-            KANJI_RUN.search(text) or unicodedata.normalize("NFKC", text.strip()) in JA_LETTER_NAMES)):
+            KANJI_RUN.search(translated) or unicodedata.normalize("NFKC", text.strip()) in JA_LETTER_NAMES)):
         if convert is None:
             import pykakasi
 
@@ -146,14 +152,14 @@ def tokenize_line(text, language, vocab, convert=None):
         readings = mapped_readings(text, convert)
         return readings, reading_tokens(readings, convert, vocab, text), convert
 
-    if KANJI_RUN.search(text):
+    if KANJI_RUN.search(text) or (language == "zh" and KANJI_RUN.search(translated)):
         from pypinyin import Style, lazy_pinyin
 
-        sounds = lazy_pinyin(text.translate(NUMERALS), style=Style.NORMAL, errors=list)
+        sounds = lazy_pinyin(translated, style=Style.NORMAL, errors=list)
         if len(sounds) != len(text):
             raise ValueError(f"拼音无法逐字回映：{text}")
     else:
-        sounds = list(text)
+        sounds = [EN_DIGIT_WORDS.get(unicodedata.normalize("NFKC", ch), ch) for ch in text]
     readings = []
     tokens = []
     for i, (glyph, sound) in enumerate(zip(text, sounds)):
@@ -470,6 +476,19 @@ def emission_predictor(torch, bundle, device, log):
             device = "cpu"
             log("MMS_FA 显存不足，回退 CPU 推理")
         return infer(waveform, "cpu")
+    def close():
+        nonlocal model
+        if model is not None:
+            try:
+                model.cpu()
+            except Exception:
+                pass
+            model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    predict.close = close
     return predict
 
 
@@ -539,68 +558,71 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
                              token_guides=token_guides, guide_weight=guide_weight)
 
     entries = []
-    for window in windows:
-        log(f"MMS_FA 第 {window.first_line + 1}–{window.stop_line} 句 "
-            f"{window.start:.2f}–{window.end:.2f}s"
-            f"（音频 {max(0, window.start - 3):.2f}–{min(duration, window.end + 3):.2f}s）")
-        block = lyrics[window.first_line:window.stop_line]
-        # Word priors keep repeated English lines in their own part of the window,
-        # including lines between anchors that Whisper skipped.
-        window_guides = token_time_guides(block, (
-            {j: span for j, span in guides.get(i, {}).items() if window.start <= span[0] < window.end}
-            for i in range(window.first_line, window.stop_line)
-        )) if language == "en" else None
-        decoded = decode_interval(block, window.start, window.end, window_guides, guide_weight=18)
-        for entry in decoded:
-            entry["_ctc_window"] = (window.start, window.end)
-            entry["_ctc_raw_chars"] = entry["chars"].copy()
+    try:
+        for window in windows:
+            log(f"MMS_FA 第 {window.first_line + 1}–{window.stop_line} 句 "
+                f"{window.start:.2f}–{window.end:.2f}s"
+                f"（音频 {max(0, window.start - 3):.2f}–{min(duration, window.end + 3):.2f}s）")
+            block = lyrics[window.first_line:window.stop_line]
+            # Word priors keep repeated English lines in their own part of the window,
+            # including lines between anchors that Whisper skipped.
+            window_guides = token_time_guides(block, (
+                {j: span for j, span in guides.get(i, {}).items() if window.start <= span[0] < window.end}
+                for i in range(window.first_line, window.stop_line)
+            )) if language == "en" else None
+            decoded = decode_interval(block, window.start, window.end, window_guides, guide_weight=18)
+            for entry in decoded:
+                entry["_ctc_window"] = (window.start, window.end)
+                entry["_ctc_raw_chars"] = entry["chars"].copy()
 
-        repairs = {}
-        for i, entry in enumerate(decoded):
-            index = window.first_line + i
-            guide = guides.get(index) or {}
-            voiced = [j for j, span in enumerate(entry["chars"]) if span is not None]
-            if not voiced or len(guide) < 0.55 * len(voiced):
-                continue
-            first_glyph, last_glyph = min(guide), max(guide)
-            if first_glyph > voiced[0] + 1 or last_glyph < voiced[-1] - 2:
-                continue
-            first = starts.get(index, (guide[first_glyph][0], 0))[0]
-            last = ends.get(index, (guide[last_glyph][1], 0))[0]
-            if (first < last and (has_stall(entry) or abs(entry["start"] - first) > 0.65
-                                  or abs(entry["end"] - last) > 0.85)):
-                repairs[i] = (first, last, guide)
-
-        for i, (first, last, guide) in repairs.items():
-            original = decoded[i]
-            start = max(window.start, first - 0.20, decoded[i - 1]["end"] if i else window.start)
-            end = min(window.end, last + 0.20)
-            if i + 1 in repairs:
-                end = min(end, repairs[i + 1][0] - 0.05)
-            elif i + 1 < len(decoded):
-                end = min(end, decoded[i + 1]["start"])
-            if end - start < 0.15:
-                continue
-            try:
-                token_guides = token_time_guides(block[i:i + 1], [guide])
-                corrected, = decode_interval(block[i:i + 1], start, end, token_guides)
-                if has_stall(corrected):
+            repairs = {}
+            for i, entry in enumerate(decoded):
+                index = window.first_line + i
+                guide = guides.get(index) or {}
+                voiced = [j for j, span in enumerate(entry["chars"]) if span is not None]
+                if not voiced or len(guide) < 0.55 * len(voiced):
                     continue
-                decoded[i] = {**original, **corrected, "_ctc_repair_window": (start, end)}
-                log(f"MMS_FA 第 {window.first_line + i + 1} 句词锚重对齐 {start:.2f}–{end:.2f}s")
-            except ValueError as exc:
-                log(f"局部词锚未找到声学路径：{exc}")
-        for i, entry in enumerate(decoded):
-            index = window.first_line + i
-            start_hint = starts.get(index, (None, 0))[0]
-            floor = decoded[i - 1]["end"] if i else window.start
-            if trim_opening_across_vocal_break(entry, quiet_spans, start_hint):
-                log(f"MMS_FA 第 {index + 1} 句首音跨越人声停顿，已移到复唱位置")
-            elif language == "en" and tighten_english_pickup(entry, guides.get(index, {}), quiet_spans, floor):
-                log(f"MMS_FA 第 {index + 1} 句英文语气词已贴近首个可靠词锚")
-            elif pull_isolated_prefix(entry, start_hint, floor):
-                log(f"MMS_FA 第 {index + 1} 句孤立前置字已拉回")
-        entries.extend(decoded)
+                first_glyph, last_glyph = min(guide), max(guide)
+                if first_glyph > voiced[0] + 1 or last_glyph < voiced[-1] - 2:
+                    continue
+                first = starts.get(index, (guide[first_glyph][0], 0))[0]
+                last = ends.get(index, (guide[last_glyph][1], 0))[0]
+                if (first < last and (has_stall(entry) or abs(entry["start"] - first) > 0.65
+                                      or abs(entry["end"] - last) > 0.85)):
+                    repairs[i] = (first, last, guide)
+
+            for i, (first, last, guide) in repairs.items():
+                original = decoded[i]
+                start = max(window.start, first - 0.20, decoded[i - 1]["end"] if i else window.start)
+                end = min(window.end, last + 0.20)
+                if i + 1 in repairs:
+                    end = min(end, repairs[i + 1][0] - 0.05)
+                elif i + 1 < len(decoded):
+                    end = min(end, decoded[i + 1]["start"])
+                if end - start < 0.15:
+                    continue
+                try:
+                    token_guides = token_time_guides(block[i:i + 1], [guide])
+                    corrected, = decode_interval(block[i:i + 1], start, end, token_guides)
+                    if has_stall(corrected):
+                        continue
+                    decoded[i] = {**original, **corrected, "_ctc_repair_window": (start, end)}
+                    log(f"MMS_FA 第 {window.first_line + i + 1} 句词锚重对齐 {start:.2f}–{end:.2f}s")
+                except (ValueError, RuntimeError) as exc:
+                    log(f"局部词锚未找到声学路径：{exc}")
+            for i, entry in enumerate(decoded):
+                index = window.first_line + i
+                start_hint = starts.get(index, (None, 0))[0]
+                floor = decoded[i - 1]["end"] if i else window.start
+                if trim_opening_across_vocal_break(entry, quiet_spans, start_hint):
+                    log(f"MMS_FA 第 {index + 1} 句首音跨越人声停顿，已移到复唱位置")
+                elif language == "en" and tighten_english_pickup(entry, guides.get(index, {}), quiet_spans, floor):
+                    log(f"MMS_FA 第 {index + 1} 句英文语气词已贴近首个可靠词锚")
+                elif pull_isolated_prefix(entry, start_hint, floor):
+                    log(f"MMS_FA 第 {index + 1} 句孤立前置字已拉回")
+            entries.extend(decoded)
+    finally:
+        predict.close()
     refine_tails_at_vocal_break(entries, quiet_spans)
     return entries
 

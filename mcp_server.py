@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """mcp_server.py —— 把 ktv_pipeline 包成一个最小 MCP 服务（stdio，换行分隔 JSON-RPC）。
 
-只暴露一个工具：make_ktv_and_upload。
+只暴露一个工具：run_ktv_workflow（兼容旧别名 make_ktv_and_upload）。
 
 为什么是换行分隔 JSON-RPC：MCP 的 stdio 传输就是「一行一个 JSON 对象」，
 不是 LSP 那种 Content-Length 头。流行的 MCP 客户端（Claude Desktop / Cursor /
@@ -15,8 +15,8 @@ Cherry Studio / Cline 等）都按这个规格。
     {
       "mcpServers": {
         "ktv": {
-          "command": "C:/Users/qq675/AppData/Local/Programs/Python/Python312/python.exe",
-          "args": ["F:/deepseek工作流/ktv-pipeline/mcp_server.py"],
+          "command": "C:/Users/<你>/AppData/Local/Programs/Python/Python312/python.exe",
+          "args": ["<项目目录>/mcp_server.py"],
           "env": { "DEEPSEEK_API_KEY": "sk-xxxx" }
         }
       }
@@ -26,12 +26,11 @@ Cherry Studio / Cline 等）都按这个规格。
     python mcp_server.py
     {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}
     {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-    {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"make_ktv_and_upload","arguments":{"song":"夜に駆ける"}}}
+    {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_ktv_workflow","arguments":{"song_query":"夜に駆ける"}}}
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import sys
@@ -99,7 +98,7 @@ TOOL_DEFINITION = {
             },
             "separate_vocals": {
                 "type": "boolean",
-                "description": "是否先用 demucs 分离人声再识别（更准，慢很多）。默认 false。",
+                "description": "是否先用 demucs 分离人声再识别（更准；MMS_FA 始终使用分离人声）。song_query 工作流默认 true，直连模式默认 false。",
             },
             "upload": {
                 "type": "boolean",
@@ -115,7 +114,7 @@ TOOL_DEFINITION = {
             },
             "font": {
                 "type": "string",
-                "description": "ASS 字幕字体名，默认 Microsoft YaHei。",
+                "description": "ASS 字幕字体名，默认 SimHei。",
             },
             "asr_model": {
                 "type": "string",
@@ -184,8 +183,6 @@ def build_argv(arguments: dict):
     video = (arguments.get("video") or "").strip()
     if not song and not video:
         raise ktv.KtvError("song 与 video 至少要给一个（video 是本地视频绝对路径，song 是歌名）。")
-    if song:
-        argv.append(song)
     if video:
         argv += ["--video", video]
 
@@ -213,14 +210,18 @@ def build_argv(arguments: dict):
     delay = arguments.get("dtime", arguments.get("delay_hours"))
     if delay is not None:
         argv += ["--dtime", str(delay)]
-    if arguments.get("separate_vocals"):
+    if arguments.get("separate_vocals") is True:
         argv.append("--separate-vocals")
+    elif arguments.get("separate_vocals") is False:
+        argv.append("--no-separate-vocals")
     if arguments.get("upload"):
         argv.append("--upload")
     if arguments.get("offline_text"):
         argv.append("--offline-text")
     if arguments.get("ass_only"):
         argv.append("--ass-only")
+    if song:
+        argv += ["--", song]
     return argv, ktv
 
 
@@ -244,6 +245,7 @@ def call_tool(arguments: dict) -> dict:
             return ktv.pipeline(args)
         finally:
             sys.stdout = real_stdout  # type: ignore[assignment]
+            ktv.release_cuda_memory()
     except SystemExit as exc:  # argparse 报错
         return {"ok": False, "error": "参数错误（argparse 退出码 %s）" % exc.code, "argv": argv}
     except Exception as exc:  # noqa: BLE001
@@ -260,11 +262,12 @@ def call_tool(arguments: dict) -> dict:
 def call_workflow(arguments: dict) -> dict:
     """对话式单工具：一次调用跑完整条流水线（≤2 次 DeepSeek 调用）。"""
     import auto_ktv
+    import ktv_pipeline as ktv
 
     real_stdout = sys.stdout
     sys.stdout = sys.stderr  # pipeline 的 print 不能污染协议流
     try:
-        argv = [str(arguments["song_query"]).strip()]
+        argv = []
         for key in ("video", "title_hint", "max_height", "source", "copyright", "proxy",
                     "cookies_from_browser", "mode", "asr_model", "language", "outdir",
                     "tid", "lyrics_source", "font"):
@@ -276,10 +279,12 @@ def call_workflow(arguments: dict) -> dict:
         for key in ("upload", "offline_text", "ass_only"):
             if arguments.get(key):
                 argv.append("--" + key.replace("_", "-"))
-        if arguments.get("separate_vocals") is False:
+        if arguments.get("separate_vocals") is True:
+            argv.append("--separate-vocals")
+        elif arguments.get("separate_vocals") is False:
             argv.append("--no-separate-vocals")
+        argv += ["--", str(arguments["song_query"]).strip()]
         args = auto_ktv.build_parser().parse_args(argv)
-        args.batch_mode = False
         result = auto_ktv.run_song(args.song, args)
         return result
     except SystemExit as exc:
@@ -292,6 +297,7 @@ def call_workflow(arguments: dict) -> dict:
         }
     finally:
         sys.stdout = real_stdout  # type: ignore[assignment]
+        ktv.release_cuda_memory()
 
 
 def handle(msg: dict) -> None:
@@ -363,13 +369,10 @@ def main() -> int:
         _log("提示：未设置 DEEPSEEK_API_KEY，模型调用会失败（可用 offline_text=true 走 0 Token 模式）")
 
     _log("MCP 服务已启动（stdio）。只提供一个工具：%s" % TOOL_NAME)
-    buf = io.StringIO()
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        buf.seek(0)
-        buf.truncate(0)
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
