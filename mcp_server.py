@@ -15,7 +15,7 @@ Cherry Studio / Cline 等）都按这个规格。
     {
       "mcpServers": {
         "ktv": {
-          "command": "C:/Users/<你>/AppData/Local/Programs/Python/Python312/python.exe",
+          "command": "<项目目录>/.venv/Scripts/python.exe",
           "args": ["<项目目录>/mcp_server.py"],
           "env": { "DEEPSEEK_API_KEY": "sk-xxxx" }
         }
@@ -32,7 +32,6 @@ Cherry Studio / Cline 等）都按这个规格。
 from __future__ import annotations
 
 import json
-import os
 import sys
 import traceback
 from pathlib import Path
@@ -94,7 +93,7 @@ TOOL_DEFINITION = {
             "mode": {
                 "type": "string",
                 "enum": ["roll", "next", "alternating", "bilingual", "auto"],
-                "description": "默认 roll（双轨轮流扫色）。next 固定下一句预览；bilingual 输出双语。",
+                "description": "默认 alternating（KTV_UP/KTV_DOWN 双行交替）。next 固定下一句预览；bilingual 无译文时回退 alternating。",
             },
             "separate_vocals": {
                 "type": "boolean",
@@ -149,6 +148,14 @@ TOOL_DEFINITION = {
                 "enum": ["auto", "lrc", "asr"],
                 "description": "歌词文本来源，默认 auto。",
             },
+            "lyrics": {
+                "type": "string",
+                "description": "本地 UTF-8 纯文本或 LRC 歌词文件路径，优先于自动检索。",
+            },
+            "aligner_ckpt": {
+                "type": "string",
+                "description": "本地 .pt 权重路径。默认优先 models/song-mms-v3.pt、其次 v2。填 baseline 使用原版 MMS_FA。",
+            },
         },
         "additionalProperties": False,
     },
@@ -186,7 +193,7 @@ def build_argv(arguments: dict):
     if video:
         argv += ["--video", video]
 
-    mode = arguments.get("mode") or "roll"
+    mode = arguments.get("mode") or "alternating"
     argv += ["--mode", str(mode)]
 
     mapping = {
@@ -200,6 +207,8 @@ def build_argv(arguments: dict):
         "copyright": "--copyright",
         "max_height": "--max-height",
         "lyrics_source": "--lyrics-source",
+        "lyrics": "--lyrics",
+        "aligner_ckpt": "--aligner-ckpt",
     }
     for key, flag in mapping.items():
         val = arguments.get(key)
@@ -270,7 +279,7 @@ def call_workflow(arguments: dict) -> dict:
         argv = []
         for key in ("video", "title_hint", "max_height", "source", "copyright", "proxy",
                     "cookies_from_browser", "mode", "asr_model", "language", "outdir",
-                    "tid", "lyrics_source", "font"):
+                    "tid", "lyrics_source", "lyrics", "aligner_ckpt", "font"):
             if arguments.get(key) not in (None, ""):
                 argv += ["--" + key.replace("_", "-"), str(arguments[key])]
         delay = arguments.get("delay_hours", arguments.get("dtime"))
@@ -365,7 +374,9 @@ def main() -> int:
         except Exception:
             pass
 
-    if not os.environ.get("DEEPSEEK_API_KEY"):
+    from ktv_pipeline import deepseek_key_available
+
+    if not deepseek_key_available():
         _log("提示：未设置 DEEPSEEK_API_KEY，模型调用会失败（可用 offline_text=true 走 0 Token 模式）")
 
     _log("MCP 服务已启动（stdio）。只提供一个工具：%s" % TOOL_NAME)

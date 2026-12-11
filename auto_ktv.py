@@ -202,6 +202,10 @@ def run_song(song: str, args) -> dict:
         argv.append("--no-separate-vocals")
     if args.cache_dir:
         argv += ["--cache-dir", str(args.cache_dir)]
+    if getattr(args, "aligner_ckpt", None):
+        argv += ["--aligner-ckpt", str(args.aligner_ckpt)]
+    if getattr(args, "lyrics", None):
+        argv += ["--lyrics", str(args.lyrics)]
     if args.proxy:
         argv += ["--proxy", args.proxy]
     if args.cookies_from_browser:
@@ -311,6 +315,9 @@ def run_song(song: str, args) -> dict:
         "source": source_url or summary.get("source") or "",
         "lines": summary.get("lines"),
         "alignment": summary.get("alignment"),
+        "aligner_checkpoint": summary.get("aligner_checkpoint"),
+        "lyrics_source": summary.get("lyrics_source"),
+        "warnings": summary.get("warnings", []),
         "tail_stats": summary.get("tail_stats"),
         "elapsed_sec": round(time.time() - t0, 1),
         "api": tokens,
@@ -340,12 +347,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--search-count", type=int, default=5)
     p.add_argument("--min-duration", type=float, default=60.0)
     p.add_argument("--max-duration", type=float, default=600.0)
-    p.add_argument("--mode", default="roll")
+    p.add_argument("--mode", default="alternating")
     p.add_argument("--asr-model", default="medium")
+    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认优先 v3、其次 v2；baseline 使用原版）")
     p.add_argument("--language", default="", help="歌词语言，如 ja / zh / en；默认自动识别")
     p.add_argument("--separate-vocals", action="store_true", default=True)
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false")
     p.add_argument("--lyrics-source", default="auto", choices=["auto", "lrc", "asr"])
+    p.add_argument("--lyrics", type=Path, help="UTF-8 纯文本或 LRC 歌词文件")
     p.add_argument("--offline-text", action="store_true")
     p.add_argument("--font", default="SimHei")
     p.add_argument("--crf", type=int, default=None)
@@ -391,6 +400,8 @@ def main(argv=None) -> int:
         try:
             summary = run_song(song, args)
             results.append(summary)
+            for warning in summary.get("warnings", []):
+                print(warning)
             if args.ass_only:
                 print("【ASS】%s" % summary["ass"])
                 continue

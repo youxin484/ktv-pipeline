@@ -13,7 +13,7 @@
 
 用法示例：
     python ktv_pipeline.py "夜に駆ける YOASOBI"
-    python ktv_pipeline.py --video "F:/music/某首歌.mp4"
+    python ktv_pipeline.py --video "media/某首歌.mp4"
     python ktv_pipeline.py "某首歌" --upload
     python ktv_pipeline.py --self-test
 """
@@ -25,6 +25,7 @@ import difflib
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +38,11 @@ import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from ktv_timing import (
+    VocalActivityProfile, ass_silent_indices, ass_unvoiced, collapsed,
+    cue_units, minimum_cue_duration, phonetic_unit_weights, weighted_glyph_times,
+)
 
 def to_kana_flat(text: str) -> str:
     """日文归一成平假名（汉字/假名），非日文原样小写。"""
@@ -56,34 +62,53 @@ def to_kana_flat(text: str) -> str:
 
 VERSION = "1.1.0"
 
+PROJECT_ROOT = Path(__file__).resolve().parent
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+_LOCAL_PATH_SETTINGS = frozenset({
+    "FFMPEG_BIN", "FFPROBE_BIN", "BILIUP_BIN", "BILIUP_COOKIE", "DENO_BIN", "YTDLP_BIN",
+    "TORCH_HOME", "XDG_CACHE_HOME", "HF_HOME",
+})
+
+
+def project_path(value):
+    return PROJECT_ROOT / Path(os.path.expandvars(str(value))).expanduser()
+
 
 def _load_local_env() -> None:
-    """环境变量没设时，从项目目录的 .env / key.txt 读 DEEPSEEK_API_KEY（环境变量优先）。"""
-    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        return
-    base = Path(__file__).resolve().parent
-    for name in (".env", "key.txt"):
-        f = base / name
-        if not f.exists():
+    """Read known settings from the checkout, with process settings taking precedence."""
+    valid = _LOCAL_PATH_SETTINGS | {"DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"}
+    try:
+        lines = (PROJECT_ROOT / ".env").read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        lines = ()
+    for line in lines:
+        key, separator, value = line.removeprefix("export ").partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or key not in valid or os.environ.get(key, "").strip():
             continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if value:
+            os.environ[key] = str(project_path(value)) if key in _LOCAL_PATH_SETTINGS else value
+
+    if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
         try:
-            text = f.read_text(encoding="utf-8-sig", errors="ignore")
-        except OSError:
-            continue
-        for line in text.splitlines():
+            lines = (PROJECT_ROOT / "key.txt").read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError):
+            return
+        for line in lines:
             line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.lower().startswith("deepseek_api_key") or "=" in line:
-                val = line.partition("=")[2].strip().strip('"').strip("'")
-            elif line.startswith("sk-"):
-                val = line
+            key, separator, value = line.partition("=")
+            if separator and key.strip() == "DEEPSEEK_API_KEY":
+                value = value.strip().strip('"').strip("'")
+            elif not separator and line.startswith("sk-"):
+                value = line
             else:
                 continue
-            if val:
-                os.environ["DEEPSEEK_API_KEY"] = val
-                return
+            if value:
+                os.environ["DEEPSEEK_API_KEY"] = value
+                break
+
 
 DEEPSEEK_MODEL = "deepseek-chat"  # 硬编码：本项目只用 chat 模型，推理模型一律不使用
 
@@ -208,25 +233,35 @@ def run_cmd(cmd, cwd=None, echo=True, check=True, timeout=None, env=None):
     return res
 
 
+def bundled_tool(name):
+    filename = f"{name}.exe" if os.name == "nt" else name
+    path = PROJECT_ROOT / "bin" / filename
+    return str(path) if path.is_file() else None
+
+
+def configured_tool(env_key):
+    value = os.environ.get(env_key, "").strip() if env_key else ""
+    path = project_path(value) if value else None
+    return str(path.resolve()) if path is not None and path.is_file() else None
+
+
 def which_tool(name: str, env_key=None):
-    if env_key:
-        val = os.environ.get(env_key)
-        if val and Path(val).exists():
-            return str(Path(val))
-    found = shutil.which(name)
-    if found:
-        return found
-    if name == "ffmpeg":
-        local = Path(__file__).with_name("ffmpeg.exe")
-        if local.exists():
-            return str(local)
-    if name == "ffprobe":
-        ffm = which_tool("ffmpeg")
-        if ffm:
-            cand = Path(ffm).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
-            if cand.exists():
-                return str(cand)
-    return None
+    _load_local_env()
+    return bundled_tool(name) or configured_tool(env_key) or shutil.which(name)
+
+
+def _prepare_runtime():
+    _load_local_env()
+    # Whisper and Demucs also launch FFmpeg themselves by executable name.
+    bin_dir = str(PROJECT_ROOT / "bin")
+    override = configured_tool("FFMPEG_BIN")
+    priority = [bin_dir] + ([str(Path(override).parent)] if override else [])
+    original = os.environ.get("PATH", "").split(os.pathsep)
+    keys = {os.path.normcase(os.path.normpath(path)) for path in priority}
+    os.environ["PATH"] = os.pathsep.join(
+        dict.fromkeys(priority + [path for path in original
+                                 if path and os.path.normcase(os.path.normpath(path)) not in keys])
+    )
 
 
 def require_tool(name: str, env_key, hint: str) -> str:
@@ -246,6 +281,29 @@ def probe_duration(ffprobe: str, media: Path) -> float:
         return float(res.stdout.strip().splitlines()[-1])
     except Exception:
         return 0.0
+
+
+def probe_video_resolution(ffprobe: str, media: Path) -> tuple[int, int]:
+    res = run_cmd(
+        [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+         "-of", "json", str(media)],
+        echo=False,
+        check=False,
+    )
+    try:
+        stream = (json.loads(res.stdout).get("streams") or [])[0]
+        width, height = int(stream["width"]), int(stream["height"])
+    except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise fail("无法读取视频分辨率：%s" % media)
+    if width <= 0 or height <= 0:
+        raise fail("视频分辨率无效：%dx%d" % (width, height))
+    return width, height
+
+
+def ass_canvas_for_video(video_w: int, video_h: int, base_height: int = 1080) -> tuple[int, int]:
+    if video_w <= 0 or video_h <= 0 or base_height <= 0:
+        raise fail("视频或 ASS 画布分辨率无效：%sx%s" % (video_w, video_h))
+    return max(1, int(round(base_height * video_w / video_h))), base_height
 
 
 def slugify(text: str, limit: int = 40) -> str:
@@ -437,26 +495,51 @@ def deepseek_chat(
     return text
 
 
+def deepseek_key_available() -> bool:
+    _load_local_env()
+    return bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+
+
 # ----------------------------------------------------------------------------
 # 1) 搜索候选 + 让模型挑官方 MV
 # ----------------------------------------------------------------------------
 
 
 def ytdlp_base():
-    if os.environ.get("YTDLP_BIN"):
-        return [os.environ["YTDLP_BIN"]]
-    exe = shutil.which("yt-dlp")
-    if exe:
-        return [exe]
+    _load_local_env()
+    executable = bundled_tool("yt-dlp") or configured_tool("YTDLP_BIN")
+    if executable:
+        return [executable]
     try:
         import yt_dlp  # noqa: F401
+    except ImportError:
+        executable = shutil.which("yt-dlp")
+        if executable:
+            return [executable]
+        raise fail("未找到 yt-dlp。请运行 setup_windows.ps1，或将 yt-dlp.exe 放入项目 bin 目录。")
+    return [sys.executable, "-m", "yt_dlp"]
 
-        return [sys.executable, "-m", "yt_dlp"]
-    except Exception:
-        raise fail(
-            "未找到 yt-dlp。请执行：%s -m pip install -U yt-dlp\n"
-            "或下载单文件版 yt-dlp.exe 放到 PATH / 设置环境变量 YTDLP_BIN。" % sys.executable
-        )
+
+def ytdlp_cookie_args(cookies):
+    """显式指定浏览器 Cookie 时优先使用；否则根目录有 Cookie 导出文件就自动挂载。"""
+    if cookies:
+        return ["--cookies-from-browser", cookies]
+    for name in ("youtube_cookies.txt", "www.youtube.com_cookies.txt"):
+        path = PROJECT_ROOT / name
+        if path.is_file():
+            return ["--cookies", str(path)]
+    return []
+
+
+def ytdlp_runtime_args():
+    """Pass explicit JS executable paths so yt-dlp uses the same lookup order."""
+    runtimes = ("deno", "node")
+    local = [(name, bundled_tool(name)) for name in runtimes]
+    resolved = local if any(path for _, path in local) else [
+        (name, which_tool(name, "DENO_BIN" if name == "deno" else None)) for name in runtimes
+    ]
+    options = [arg for name, path in resolved if path for arg in ("--js-runtimes", f"{name}:{path}")]
+    return ["--no-js-runtimes", *options] if options else []
 
 
 def search_candidates(song: str, count: int, proxy, cookies):
@@ -469,8 +552,8 @@ def search_candidates(song: str, count: int, proxy, cookies):
     ]
     if proxy:
         cmd += ["--proxy", proxy]
-    if cookies:
-        cmd += ["--cookies-from-browser", cookies]
+    cmd += ytdlp_cookie_args(cookies)
+    cmd += ytdlp_runtime_args()
     res = run_cmd(cmd, echo=False, check=False)
     entries = []
     for line in res.stdout.splitlines():
@@ -514,6 +597,9 @@ def filter_candidates(cands, min_dur: float, max_dur: float):
 
 
 def pick_official_mv(song, cands, budget, cache_dir):
+    if not deepseek_key_available():
+        log("[提示] 未配置 DEEPSEEK_API_KEY，模型选片不可用；暂用搜索结果第 1 条，请复核。")
+        return cands[0], 1
     rows = []
     for i, c in enumerate(cands, 1):
         rows.append(
@@ -521,17 +607,21 @@ def pick_official_mv(song, cands, budget, cache_dir):
             % (i, fmt_mmss(c.get("duration") or 0), c["channel"][:30], c["title"][:80])
         )
     prompt = "歌曲：%s\n候选（编号|时长|频道|标题）：\n%s\n只回复最像官方原版MV的编号（一个整数）：" % (song, "\n".join(rows))
-    text = deepseek_chat(
-        budget=budget,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT_PICK},
-            {"role": "user", "content": prompt},
-        ],
-        max_tokens=8,
-        tag="call1_pick",
-        cache_dir=cache_dir,
-        temperature=0.0,
-    )
+    try:
+        text = deepseek_chat(
+            budget=budget,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT_PICK},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=8,
+            tag="call1_pick",
+            cache_dir=cache_dir,
+            temperature=0.0,
+        )
+    except KtvError as exc:
+        log("[提示] DeepSeek 选片调用失败；暂用搜索结果第 1 条，请复核。原因：%s" % exc)
+        return cands[0], 1
     m = re.search(r"\d+", text)
     if not m:
         raise fail("模型没有返回合法编号（原文：%r）。请重试，或用 --video 指定本地文件。" % text[:80])
@@ -565,8 +655,11 @@ def download_mv(cand, dest_dir: Path, proxy, cookies, max_height: int = 1080) ->
         cmd += ["-S", "res:%d" % int(max_height)]
     if proxy:
         cmd += ["--proxy", proxy]
-    if cookies:
-        cmd += ["--cookies-from-browser", cookies]
+    cmd += ytdlp_cookie_args(cookies)
+    cmd += ytdlp_runtime_args()
+    ffmpeg = which_tool("ffmpeg", "FFMPEG_BIN")
+    if ffmpeg:
+        cmd += ["--ffmpeg-location", ffmpeg]
     cmd.append(cand["url"])
     res = run_cmd(cmd, echo=True, check=False)
     for line in reversed(res.stdout.splitlines()) if res.rc == 0 else ():
@@ -931,7 +1024,11 @@ def postprocess_entries(entries, offset=0.0):
             b = a + 0.05
         out = []
         cur = a
-        for item in e.get("chars") or []:
+        silent = ass_silent_indices(text)
+        for i, item in enumerate(e.get("chars") or []):
+            if item is None or i in silent:
+                out.append(None)
+                continue
             s, t = float(item[0]) + offset, float(item[1]) + offset
             s = max(s, cur)
             if t < s + 0.02:
@@ -943,20 +1040,71 @@ def postprocess_entries(entries, offset=0.0):
                 issues.append("「%s」字间空隙 %.2fs（%.2f→%.2f）" % (text[:14], s - cur, cur, s))
             out.append((s, t))
             cur = t
+        voiced = [span for span in out if span is not None]
         if out:
             e["chars"] = out
-            b = max(b, out[-1][1])
-            if b > out[-1][1] + 0.3:
-                b = out[-1][1]
-            sig = [c for c in text if c not in PUNCT and not c.isspace()]
-            if sig:
-                avg = (out[-1][1] - out[0][0]) / len(sig)
-                if avg < FAST_WARN:
-                    issues.append("「%s」平均 %.2fs/字，偏快" % (text[:14], avg))
-                elif avg > SLOW_WARN:
-                    issues.append("「%s」平均 %.2fs/字，偏慢" % (text[:14], avg))
+        if voiced:
+            b = max(b, voiced[-1][1])
+            if b > voiced[-1][1] + 0.3:
+                b = voiced[-1][1]
+            avg = (voiced[-1][1] - voiced[0][0]) / len(voiced)
+            if avg < FAST_WARN:
+                issues.append("「%s」平均 %.2fs/字，偏快" % (text[:14], avg))
+            elif avg > SLOW_WARN:
+                issues.append("「%s」平均 %.2fs/字，偏慢" % (text[:14], avg))
         e["start"], e["end"] = a, b
     return entries, issues
+
+
+def shift_ctc_timeline(entries, offset, duration):
+    """Apply the requested display offset once, clipping at media boundaries."""
+    def clip(time):
+        return min(duration, max(0.0, time + offset))
+
+    shifted = []
+    for entry in entries:
+        start, end = clip(entry["start"]), clip(entry["end"])
+        if end <= start and (entry["end"] + offset <= 0 or entry["start"] + offset >= duration):
+            continue
+        entry["start"], entry["end"] = start, end
+        entry["chars"] = [None if span is None else (clip(span[0]), clip(span[1]))
+                          for span in entry["chars"]]
+        shifted.append(entry)
+    return shifted
+
+
+def audit_timeline(entries, duration, activity=None, language="", *, offset=0.0):
+    """Fail on invalid timing, report acoustic quality risks without stopping rendering."""
+    from ja_ctc import silent_sweep_stalls
+
+    warnings = []
+    previous_end = 0.0
+    for i, row in enumerate(entries, 1):
+        start, end, text = row["start"], row["end"], row["text"]
+        label = f"L{i:02d} 「{text}」"
+        if not (0 <= start < end <= duration):
+            raise fail(f"INV-1 {label} 无效演唱区间 {start:.3f}–{end:.3f}")
+        if start < previous_end - 1e-8:
+            raise fail(f"INV-2 {label} 与上一句重叠 {previous_end - start:.3f}s")
+        previous_end = end
+        chars = list(voiced_spans(text, row.get("chars", ())))
+        cursor = start
+        for j, (a, b) in chars:
+            if not all(map(math.isfinite, (a, b))) or not (cursor - 1e-7 <= a <= b <= end + 1e-7):
+                raise fail(f"INV-1 {label} 第 {j + 1} 字时间越界或倒流 {a:.3f}–{b:.3f}")
+            cursor = b
+        if collapsed(row, language):
+            warnings.append(f"INV-3 {label} {end - start:.2f}s < {minimum_cue_duration(row, language):.2f}s"
+                            f"（{cue_units(row, language):.2f} 发音单位）")
+        if activity is not None:
+            acoustic = dict(row, start=start - offset, end=end - offset,
+                            chars=[None if span is None else (span[0] - offset, span[1] - offset)
+                                   for span in row["chars"]])
+            for kind, left, right in silent_sweep_stalls(acoustic, activity, audit=True):
+                if kind == "wait":
+                    raise fail(f"INV-4 {label} 句内静默等待超过 1.5s")
+                warnings.append(f"INV-4 {label} 扫色内连续低能量 {left:.2f}–{right:.2f}s")
+    return warnings
 
 
 def enforce_no_overlap(entries):
@@ -965,7 +1113,6 @@ def enforce_no_overlap(entries):
     前一段尾部截到 next.start-0.02（截后仍 ≥0.05s 才截），否则把下一段整体往后推。
     """
     es = [e for e in entries if e.get("start") is not None and e.get("end") is not None]
-    es.sort(key=lambda e: float(e["start"]))
     for i in range(len(es) - 1):
         cur, nxt = es[i], es[i + 1]
         a, b = float(cur["start"]), float(cur["end"])
@@ -1107,12 +1254,13 @@ def _kana_slots(words):
 def _chars_from_slots(text, slots, line_start, line_end, *, japanese=True):
     """把假名槽位时间按拍数权重映射回原文字符（汉字按读音拍数摊到字）。"""
     chars = [None] * len(text)
-    sig = [i for i, ch in enumerate(text) if ch not in PUNCT and not ch.isspace()]
+    silent = ass_silent_indices(text)
+    sig = [i for i in range(len(text)) if i not in silent]
     if not sig:
-        return [(line_start, max(line_end, line_start + 0.05))] * len(text)
+        return [(line_start, line_start)] * len(text)
     if not slots:
         return uniform_char_times(text, line_start, line_end) or [(line_start, line_end)] * len(text)
-    w = char_mora_weights(text) if japanese else [1] * len(text)
+    w = phonetic_unit_weights(text, "ja" if japanese else "zh")
     w = [0.0 if text[i] in SMALL_KANA else max(0.0, float(w[i])) for i in sig]
     tot = sum(w)
     if tot <= 0:
@@ -1142,13 +1290,11 @@ def _chars_from_slots(text, slots, line_start, line_end, *, japanese=True):
         chars[i] = (float(grp[0][1]), float(grp[-1][2]))
         last_end = chars[i][1]
         si += take
-    _fill_punct(chars)
-    for i in range(1, len(chars)):
-        if chars[i] is None or chars[i - 1] is None:
-            continue
+    for previous, i in zip(sig, sig[1:]):
         a, b = chars[i]
-        if a < chars[i - 1][1]:
-            chars[i] = (chars[i - 1][1], max(b, chars[i - 1][1] + 0.02))
+        if a < chars[previous][1]:
+            chars[i] = (chars[previous][1], max(b, chars[previous][1] + 0.02))
+    _fill_punct(chars)
     return chars
 
 
@@ -1174,6 +1320,287 @@ def read_wav_mono(path):
     return data, sr
 
 
+def trim_to_vocal_activity(entries, wav_path, *, ratio=0.12, floor=0.006,
+                           min_silence=0.35, merge_gap=0.16, hop=0.02,
+                           max_fallback_char=0.90):
+    """Trim line windows at vocal activity, including a long quiet gap before later vocals.
+
+    Alignment windows sometimes swallow the next lyric after a long instrumental break.
+    Use the Demucs vocal stem to find activity runs; when a long internal silence splits
+    the window, keep the run attached to the window's onset. Re-time fallback-distributed
+    characters over this voiced span instead of retaining their stale, wider window.
+    """
+    try:
+        import numpy as np
+        data, sr = read_wav_mono(wav_path)
+    except Exception as exc:
+        log("[提示] 人声活动裁剪跳过（读音频失败：%s）" % exc, "提示")
+        return entries
+    hop_n = max(1, round(sr * hop))
+    nfr = len(data) // hop_n
+    if not nfr:
+        return entries
+    rms = np.sqrt((data[:nfr * hop_n].reshape(nfr, hop_n) ** 2).mean(axis=1) + 1e-12)
+    previous_end = 0.0
+    audio_duration = len(data) / sr
+    for e in entries:
+        if e.get("_boundary_refined"):
+            previous_end = max(previous_end, e["end"])
+            continue
+        try:
+            start, end = float(e["start"]), float(e["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        chars = e.get("chars") or []
+        text = e["text"]
+        voiced_chars = [pair for _, pair in voiced_spans(text, chars)]
+        hint_chars = [pair for _, pair in voiced_spans(text, e.get("_ctc_raw_chars") or chars)]
+        end = voiced_tail_end(text, chars, start, end)
+        char_start_hint = min((float(pair[0]) for pair in hint_chars), default=start)
+        char_end_hint = max((float(pair[1]) for pair in hint_chars), default=end)
+        # CTC can expose a reliable first glyph before its line-level span. Let
+        # that hint widen the search, but never cross the preceding lyric.
+        analysis_start = max(previous_end + 0.02,
+                             min(start - 0.30, char_start_hint - 0.10))
+        analysis_end = min(audio_duration, max(end, char_end_hint + 0.10))
+        i0, i1 = max(0, int(analysis_start / hop)), min(nfr, int(analysis_end / hop) + 1)
+        if i1 - i0 < 4:
+            previous_end = max(previous_end, end)
+            continue
+        segment = rms[i0:i1]
+        peak = float(segment.max(initial=0))
+        threshold = max(floor, peak * ratio)
+        active = segment >= threshold
+        # Activity bursts within a word are merged; only phrase-sized gaps split a window.
+        runs = []
+        idx = 0
+        while idx < len(active):
+            if not active[idx]:
+                idx += 1
+                continue
+            j = idx + 1
+            while j < len(active) and active[j]:
+                j += 1
+            if j - idx >= max(2, round(0.06 / hop)):
+                runs.append([idx, j])
+            idx = j
+        if not runs:
+            previous_end = max(previous_end, end)
+            continue
+        merged = [runs[0]]
+        for lo, hi in runs[1:]:
+            if (lo - merged[-1][1]) * hop <= merge_gap:
+                merged[-1][1] = hi
+            else:
+                merged.append([lo, hi])
+        # A long gap followed by more vocals usually means the line window swallowed
+        # a later lyric. Keep the first vocal phrase anchored to this entry.
+        chosen = [merged[0][0], merged[-1][1]]
+        if len(merged) > 1:
+            gaps = [(merged[k + 1][0] - merged[k][1], k) for k in range(len(merged) - 1)]
+            gap_frames, gap_idx = max(gaps)
+            gap_end = (i0 + merged[gap_idx][1]) * hop
+            aligned_tail_before_gap = bool(voiced_chars) and char_end_hint <= gap_end + 0.15
+            if (gap_frames * hop >= min_silence and (merged[0][0] * hop <= 0.40)
+                    and (e.get("_timing_fallback") or aligned_tail_before_gap)):
+                chosen = merged[gap_idx]
+        new_start = max(0.0, (i0 + chosen[0]) * hop)
+        new_end = min(len(data) / sr, (i0 + chosen[1]) * hop + 0.06)
+        if (not e.get("_timing_fallback") and char_start_hint < new_start
+                and start - char_start_hint <= 1.5):
+            hint_frame = min(nfr - 1, max(0, int(char_start_hint / hop)))
+            if (new_start - char_start_hint <= 1.5
+                    and rms[hint_frame] >= threshold):
+                # A CTC onset supported by the vocal envelope is more precise
+                # than a later broad RMS run boundary.
+                new_start = char_start_hint
+        if new_end <= new_start + 0.08:
+            previous_end = max(previous_end, end)
+            continue
+        old_start, old_end = start, end
+        fallback = bool(e.get("_timing_fallback"))
+        e["start"], e["end"] = new_start, new_end
+        if fallback:
+            text = e.get("text") or ""
+            chars = weighted_char_times(text, new_start, new_end)
+            # Keep any single mora/character bounded even if the vocal window is long.
+            chars = [((pair[0], min(pair[1], pair[0] + max_fallback_char))
+                      if pair is not None else None) for pair in chars]
+            voiced_ends = [b for _, (a, b) in voiced_spans(text, chars) if b > a]
+            if voiced_ends:
+                e["end"] = max(voiced_ends)
+        else:
+            clipped = []
+            silent = ass_silent_indices(text)
+            for i, item in enumerate(chars):
+                if item is None or i in silent:
+                    clipped.append(None)
+                    continue
+                a, b = float(item[0]), float(item[1])
+                a, b = max(new_start, a), min(new_end, b)
+                if b <= a:
+                    b = min(new_end, a + 0.02)
+                clipped.append((a, b))
+            raw_chars = e.get("_ctc_raw_chars") or []
+            raw_first = next(voiced_spans(text, raw_chars), None)
+            if raw_first and raw_first[0] < len(clipped) and clipped[raw_first[0]] is not None:
+                idx, (raw_a, raw_b) = raw_first[0], raw_first[1]
+                raw_a, raw_b = float(raw_a), float(raw_b)
+                frame = min(nfr - 1, max(0, int(raw_a / hop)))
+                if (0 <= raw_a - new_start <= 0.10 and raw_b > raw_a
+                        and raw_a <= clipped[idx][0] - 0.03 and rms[frame] >= threshold):
+                    # Keep the acoustic CTC first glyph when its start is backed by
+                    # vocals; repaired word priors can otherwise delay the sweep.
+                    clipped[idx] = (raw_a, min(new_end, raw_b))
+            # Snap a slightly late first aligned glyph to the vocal RMS rise.
+            # The correction is deliberately bounded so a true pickup is retained.
+            first = next((i for i, _ in voiced_spans(text, clipped)), None)
+            if first is not None:
+                a, b = clipped[first]
+                if 0.0 < a - new_start <= 0.12 and b > new_start:
+                    clipped[first] = (new_start, b)
+            chars = clipped
+        if chars:
+            e["chars"] = chars
+        if abs(new_start - old_start) > 0.03 or new_end < old_end - 0.10:
+            log("[人声裁剪]「%s」%.2f–%.2fs → %.2f–%.2fs" %
+                ((e.get("text") or "")[:14], old_start, old_end, e["start"], e["end"]))
+        previous_end = max(previous_end, float(e["end"]))
+    return entries
+
+
+def smooth_short_char_spans(entries, *, threshold=0.03, minimum=0.06):
+    """Smooth micro-spikes within a continuous word or pronunciation group."""
+    for entry in entries:
+        if entry.get("_sweep_smoothed"):
+            continue
+        text = entry.get("text") or ""
+        chars = list(entry.get("chars") or [])
+        sig = [i for i, _ in voiced_spans(text, chars)]
+        word_starts = entry.get("_boundary_word_starts", ())
+        pauses = entry.get("_boundary_pauses", ())
+        # Work only on contiguous voiced runs so pauses and line boundaries stay put.
+        groups = []
+        for idx in sig:
+            if not chars[idx] or len(chars[idx]) < 2:
+                continue
+            if (groups and idx not in word_starts and groups[-1][-1] not in pauses and idx == groups[-1][-1] + 1
+                    and chars[idx][0] <= chars[groups[-1][-1]][1] + 0.08):
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+        for group in groups:
+            spans = [list(map(float, chars[i])) for i in group]
+            if entry.get("_boundary_refined"):
+                for left, right in zip(spans, spans[1:]):
+                    left[1] = right[0]
+            durations = [max(0.0, b - a) for a, b in spans]
+            changed = False
+            for j, duration in enumerate(durations):
+                if duration > threshold + 1e-8:
+                    continue
+                need = max(0.0, minimum - duration)
+                donors = list(range(j + 1, len(durations))) + list(range(j - 1, -1, -1))
+                for donor in donors:
+                    available = max(0.0, durations[donor] - max(0.06, minimum))
+                    take = min(need, available)
+                    durations[donor] -= take
+                    durations[j] += take
+                    need -= take
+                    changed |= take > 0
+                    if need <= 1e-9:
+                        break
+            if changed:
+                cursor = spans[0][0]
+                for idx, dur in zip(group, durations):
+                    chars[idx] = (cursor, cursor + dur)
+                    cursor += dur
+        entry["chars"] = chars
+    return entries
+
+
+def _song_tempo_reference(entries, activity, language, offset=0.0):
+    """Estimate this song's median sec/unit and vocal RMS p90 from confident cues."""
+    rates = []
+    peaks = []
+    for entry in entries:
+        confidence = entry.get("_ctc_confidence")
+        if confidence is None or confidence < 0.20 or entry.get("_timeline_reallocated"):
+            continue
+        units = cue_units(entry, language)
+        span = entry["end"] - entry["start"]
+        if units < 3.0 or span <= 0:
+            continue
+        rates.append(span / units)
+        if activity is not None:
+            peaks.append(activity.p90(entry["start"] - offset, entry["end"] - offset))
+    if len(rates) < 4:
+        return None, None
+    return statistics.median(rates), (statistics.median(peaks) if peaks else None)
+
+
+def smooth_low_confidence_sweeps(entries, vocal_audio=None, *, language="", offset=0.0):
+    """Apply one weighted sweep inside each accepted acoustic interval."""
+    activity = vocal_audio
+    if vocal_audio is not None and not isinstance(vocal_audio, VocalActivityProfile):
+        activity = VocalActivityProfile(*read_wav_mono(vocal_audio))
+    song_median_rate, song_vocal_p90 = _song_tempo_reference(entries, activity, language, offset)
+    smoothed = 0
+    for index, entry in enumerate(entries):
+        reallocated = entry.get("_timeline_reallocated")
+        confidence = entry.get("_ctc_confidence")
+        if entry.get("_sweep_smoothed") or (not reallocated and (confidence is None or confidence >= 0.20)):
+            continue
+        text = entry["text"]
+        spans = list(voiced_spans(text, entry.get("chars") or []))
+        if not reallocated and len(spans) < 2:
+            continue
+        original = start, end = entry["start"], entry["end"]
+        minimum = minimum_cue_duration(entry, language)
+        dynamic_cap = (max(minimum, song_median_rate * 1.35 * cue_units(entry, language))
+                       if song_median_rate is not None else None)
+        durations = [b[1][0] - a[1][0] for a, b in zip(spans, spans[1:])]
+        if not reallocated and confidence >= 0.15:
+            durations.append(end - spans[-1][1][0])
+            exceeds_tempo = dynamic_cap is not None and (end - start) > dynamic_cap
+            if not exceeds_tempo and max(durations) < max(0.35, 4 * statistics.median(durations)):
+                continue
+        if index + 1 < len(entries):
+            end = min(end, entries[index + 1]["start"])
+        if end <= start:
+            continue
+        if activity is not None:
+            voiced = activity.voiced_bounds(start - offset, end - offset, edge_window=0.20)
+            if not voiced and not reallocated:
+                continue
+            if voiced:
+                trimmed = voiced[1] - voiced[0]
+                near_minimum = end - start < 1.2 * minimum
+                if trimmed >= minimum and (not near_minimum or trimmed >= 0.60 * (end - start)):
+                    start, end = voiced[0] + offset, voiced[1] + offset
+        if dynamic_cap is not None and end - start > dynamic_cap:
+            allow_cap = True
+            if activity is not None and song_vocal_p90 and song_vocal_p90 > 0:
+                lo_t, hi_t = activity.bounds(start - offset + dynamic_cap, end - offset)
+                if hi_t > lo_t:
+                    import numpy as np
+
+                    tail_med = float(np.median(activity.rms[lo_t:hi_t]))
+                    if tail_med >= 0.50 * song_vocal_p90:
+                        allow_cap = False
+            if allow_cap:
+                end = start + dynamic_cap
+        silent = ass_silent_indices(text)
+        entry["start"], entry["end"] = start, end
+        entry["chars"] = [span if i not in silent else None for i, span in
+                          enumerate(weighted_glyph_times(text, start, end, language))]
+        entry["_boundary_pauses"] = set()
+        entry["_sweep_smoothed"] = True
+        entry["_sweep_before_smoothing"] = original
+        smoothed += 1
+    return smoothed
+
+
 def trim_tail_silence(entries, wav_path, ratio=0.12, hop=0.02, min_gap=0.25):
     """句尾静音截断：从 end 向左扫 RMS，低于「本句峰值*ratio」且长度 ≥ min_gap 的尾段切掉。
 
@@ -1193,6 +1620,8 @@ def trim_tail_silence(entries, wav_path, ratio=0.12, hop=0.02, min_gap=0.25):
     frames = data[: nfr * hop_n].reshape(nfr, hop_n)
     rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
     for e in entries:
+        if e.get("_boundary_refined"):
+            continue
         try:
             a, b = float(e["start"]), float(e["end"])
         except Exception:
@@ -1212,8 +1641,9 @@ def trim_tail_silence(entries, wav_path, ratio=0.12, hop=0.02, min_gap=0.25):
             continue
         chars = e.get("chars") or []
         new_chars = []
-        for item in chars:
-            if item is None:
+        silent = ass_silent_indices(e["text"])
+        for i, item in enumerate(chars):
+            if item is None or i in silent:
                 new_chars.append(None)
                 continue
             s0, t0 = float(item[0]), float(item[1])
@@ -1246,12 +1676,13 @@ def extend_tail_by_vocals(entries, wav_path, *, hop=0.02):
     before, after = [], []
     ordered = sorted(entries, key=lambda e: e["start"])
     for i, entry in enumerate(ordered):
-        chars = entry.get("chars") or []
-        idx = next((j for j in range(len(chars) - 1, -1, -1)
-                    if chars[j] is not None and not ass_unvoiced(entry["text"][j])), None)
-        if idx is None:
+        if entry.get("_boundary_refined"):
             continue
-        start, old_end = chars[idx]
+        chars = entry.get("chars") or []
+        spans = list(voiced_spans(entry["text"], chars))
+        if not spans:
+            continue
+        idx, (start, old_end) = spans[-1]
         before.append(old_end - start)
         next_start = ordered[i + 1]["start"] if i + 1 < len(ordered) else float("inf")
         limit = min(start + 1.2, len(samples) / rate, next_start - 0.05)
@@ -1368,11 +1799,11 @@ def entries_from_align(model, audio, fixed, language):
     merged = 0
     for i in range(len(spans) - 1):
         st, en = spans[i]
-        sig = max(1, len([c for c in lines[i]["text"] if c not in PUNCT and not c.isspace()]))
+        sig = max(1, sum(not ass_unvoiced(c) for c in lines[i]["text"]))
         nxt_st, nxt_en = spans[i + 1]
         if (en - st) / sig >= 0.09 or nxt_st > en + 0.1:
             continue
-        sig2 = max(1, len([c for c in lines[i + 1]["text"] if c not in PUNCT and not c.isspace()]))
+        sig2 = max(1, sum(not ass_unvoiced(c) for c in lines[i + 1]["text"]))
         total = nxt_en - st
         if total <= 0.3:
             continue
@@ -1387,19 +1818,25 @@ def entries_from_align(model, audio, fixed, language):
     entries = []
     for ln, info, (start, end), ok in zip(lines, per_line, spans, reliable):
         slots = _kana_slots(info["words"]) if ok else []
-        sig_n = len([c for c in ln["text"] if c not in PUNCT and not c.isspace()])
+        sig_n = sum(not ass_unvoiced(c) for c in ln["text"])
+        timing_fallback = not bool(slots)
         if slots and len(slots) < 0.5 * max(1, sig_n):
             slots = []  # 词太少（对齐只给了 1~2 个词）→ 按拍数加权，别把整行挤到最后一个字上
+            timing_fallback = True
         chars = _chars_from_slots(ln["text"], slots, start, end, japanese=japanese)
+        if not timing_fallback:
+            start = tighten_first_voiced_glyph(ln["text"], chars, start)
         # 守卫：ASS 的 \kf 取「下一个字起点 − 这个字起点」，所以真正的冻结点是**起始间隔**。
         # 任何相邻起点间隔或单字时长超过上限（对齐把整段静音塞进了一个字）→ 整行按拍数重排。
-        if chars:
-            starts = [float(a) for a, _ in chars]
+        spans = [pair for _, pair in voiced_spans(ln["text"], chars)]
+        if spans:
+            starts = [float(a) for a, _ in spans]
             max_gap = max((starts[i + 1] - starts[i] for i in range(len(starts) - 1)), default=0.0)
-            max_dur = max(float(b) - float(a) for a, b in chars)
+            max_dur = max(float(b) - float(a) for a, b in spans)
             if max(max_gap, max_dur) > MAX_WORD_DUR:
                 log("[提示] 「%s」有字冻结 %.1fs，已按拍数重排本行" % (ln["text"][:12], max(max_gap, max_dur)), "提示")
                 chars = (weighted_char_times if japanese else uniform_char_times)(ln["text"], start, end)
+                timing_fallback = True
         entries.append(
             {
                 "text": ln["text"],
@@ -1408,6 +1845,7 @@ def entries_from_align(model, audio, fixed, language):
                 "end": end,
                 "chars": chars,
                 "_word_timed": True,
+                "_timing_fallback": timing_fallback,
             }
         )
     return entries or None
@@ -1508,19 +1946,27 @@ def map_lines_to_words(words, texts):
 
 
 SMALL_KANA = "ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ"
-PUNCT = "、。，．！？!?…・「」『』（）()【】 　~〜ー-"
 
 
 def kana_mora(hira: str) -> int:
     """数日语拍数：普通假名 1 拍；っ/ー 各 1 拍；小假名（拗音）不单独计拍。"""
     n = 0
     for ch in hira or "":
-        if ch in PUNCT:
+        if ass_unvoiced(ch):
             continue
         if ch in SMALL_KANA:
             continue
         n += 1
     return max(1, n) if hira.strip() else 0
+
+
+def _kakasi_boundary_override(text: str, pos: int, orig: str):
+    """Split a known pykakasi lexicalization error at its written word boundary."""
+    if orig == "今立" and text.startswith("今立ち", pos):
+        return [("今", "いま"), ("立", "た")]
+    if orig in ("舐", "舐む") and text.startswith("舐む", pos):
+        return [("舐", "な"), ("む", "む")] if orig.endswith("む") else [("舐", "な")]
+    return None
 
 
 def ja_tokens(text: str):
@@ -1537,55 +1983,40 @@ def ja_tokens(text: str):
     if not _kakasi:
         return []
     try:
-        return [(it.get("orig") or "", it.get("hira") or it.get("orig") or "") for it in _kakasi.convert(text)]
+        from ja_ctc import contextual_japanese_reading
+
+        out = []
+        pos = 0
+        for item in _kakasi.convert(text):
+            orig = item.get("orig") or ""
+            override = _kakasi_boundary_override(text, pos, orig)
+            if override:
+                out.extend(override)
+                pos += len(orig)
+                continue
+            hira = contextual_japanese_reading(
+                orig, item.get("hira") or orig, text[:pos], text[pos + len(orig):]
+            )
+            out.append((orig, hira))
+            pos += len(orig)
+        return out
     except Exception:
         return []
 
 
-def char_mora_weights(text: str):
-    """每个字符的拍数权重（汉字按整词读音拍数摊到字数，假名 1 拍）。"""
-    weights = [1] * len(text)
-    pos = 0
-    for orig, hira in ja_tokens(text):
-        if not orig:
-            continue
-        total = kana_mora(hira)
-        if pos + len(orig) > len(text):
-            break
-        kana_cnt = sum(1 for ch in orig if "\u3040" <= ch <= "\u30ff")
-        kanji_cnt = len(orig) - kana_cnt
-        if kanji_cnt:
-            per = max(1.0, (total - kana_cnt) / kanji_cnt)
-            for i, ch in enumerate(orig):
-                is_kana = "\u3040" <= ch <= "\u30ff"
-                weights[pos + i] = 1.0 if is_kana else per
-        pos += len(orig)
-    return weights
-
-
 def weighted_char_times(text: str, start: float, end: float):
-    """按拍数权重把 [start,end] 分给每个字符（日语用，替代平均分配）。"""
-    if not text:
-        return []
-    w = char_mora_weights(text)
-    total = sum(w) or 1.0
-    out = []
-    t = start
-    span = max(0.2, end - start)
-    for wi in w:
-        d = span * wi / total
-        out.append((t, min(end, t + d)))
-        t += d
-    return out
+    """Estimate per-glyph sweep times using the shared pronunciation weights."""
+    return weighted_glyph_times(text, start, end)
 
 
 def uniform_char_times(text: str, start: float, end: float):
     """整行均匀分配每个字符的 [起, 止]。"""
     chars = list(text)
-    sig = [i for i, ch in enumerate(chars) if ch.isalnum()]
+    silent = ass_silent_indices(text)
+    sig = [i for i in range(len(chars)) if i not in silent]
     if not sig:
         return None
-    span = max(0.05, end - start)
+    span = max(0.0, end - start)
     step = span / len(sig)
     times = [None] * len(chars)
     for k, idx in enumerate(sig):
@@ -1606,7 +2037,7 @@ def _fill_punct(times):
     nxt = None
     for i in range(len(times) - 1, -1, -1):
         if times[i] is None:
-            times[i] = nxt if nxt else (0.0, 0.0)
+            times[i] = (nxt[0], nxt[0]) if nxt else (0.0, 0.0)
         else:
             nxt = times[i]
     for i in range(len(times)):
@@ -1644,30 +2075,47 @@ def parse_meta_line(text: str, song: str):
     return {"title": title, "tags": tags, "desc": desc}
 
 
-def _lrc_candidates(song: str, timeout: int = 20):
-    """拉取 lrclib 候选（只取纯文本与元信息，时间戳后续一律不用）。"""
+_LRC_STAMP = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
+
+
+def parse_lrc_rows(lyrics):
+    rows = []
+    for line in (lyrics or "").splitlines():
+        tail = line.strip()
+        stamps = []
+        while match := _LRC_STAMP.match(tail):
+            stamps.append(int(match[1]) * 60 + float(match[2].replace(":", ".")))
+            tail = tail[match.end():].lstrip()
+        if tail and not re.fullmatch(r"\[[A-Za-z]+:[^\]]*\]", tail):
+            rows.extend((stamp, tail) for stamp in (stamps or [None]))
+    return rows
+
+
+def _lrc_request(endpoint, timeout):
     try:
-        import urllib.parse
         import urllib.request
 
-        q = urllib.parse.quote(song)
         req = urllib.request.Request(
-            "https://lrclib.net/api/search?q=%s" % q, headers={"User-Agent": "ktv-pipeline/1.1"}
+            "https://lrclib.net/api/" + endpoint, headers={"User-Agent": "ktv-pipeline/1.1"}
         )
-        data = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.load(response)
     except Exception:
-        return []
+        return None
+
+
+def _lrc_candidates(song: str, timeout: int = 20):
+    """Keep catalog timestamps separately from the lyrics displayed on screen."""
+    import urllib.parse
+
+    data = _lrc_request("search?q=" + urllib.parse.quote(song), timeout)
     out = []
     for item in data or []:
-        lrc = item.get("plainLyrics") or item.get("syncedLyrics") or ""
-        rows = []
-        for line in lrc.splitlines():
-            text = re.sub(r"^(?:\[\d+:\d+(?:\.\d+)?\]\s*)+", "", line).strip()
-            if text:
-                rows.append((0.0, text))
+        synced = parse_lrc_rows(item.get("syncedLyrics"))
+        rows = parse_lrc_rows(item.get("plainLyrics")) or synced
         if len(rows) >= 8:
             out.append({"id": item.get("id"), "duration": item.get("duration"), "trackName": item.get("trackName"),
-                        "artistName": item.get("artistName"), "rows": rows})
+                        "artistName": item.get("artistName"), "rows": rows, "synced_rows": synced})
     return out
 
 
@@ -1675,6 +2123,39 @@ def _norm_song(text) -> str:
     """歌名归一：去掉空格标点并转小写，用于判断缓存是否属于同一首歌。"""
     normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
     return "".join(ch for ch in normalized if unicodedata.category(ch)[0] in "LMN")
+
+
+def clean_lrc_query(text):
+    text = unicodedata.normalize("NFKC", text).replace("*", "")
+    text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]|【[^】]*】", " ", text)
+    text = re.split(r"(?:^|\s)(?:feat|ft|featuring)\.?\s+", text, maxsplit=1, flags=re.I)[0]
+    return " ".join(text.strip(" 「」『』-–—").split())
+
+
+def drop_lrc_title_credit(lines, song):
+    """Drop an exact title/artist credit that a synced catalog put before the lyrics."""
+    if not lines:
+        return lines
+    parts = re.split(r"\s+[-–—]\s+", lines[0]["text"], maxsplit=1)
+    if len(parts) == 2:
+        a, b = (_norm_song(clean_lrc_query(part)) for part in parts)
+        if a and b and _norm_song(clean_lrc_query(song)) in {a + b, b + a}:
+            log("[歌词] 跳过同步歌词里的歌名与歌手署名")
+            return lines[1:]
+    return lines
+
+
+def lrc_queries(song, video_title=""):
+    clean = clean_lrc_query(song)
+    for source in (video_title, song):
+        halves = re.split(r"\s+[-–—]\s+", unicodedata.normalize("NFKC", source), maxsplit=1)
+        if len(halves) == 2:
+            artist, title = map(clean_lrc_query, halves)
+            if artist and title and _norm_song(title) in _norm_song(clean):
+                return f"{title} {artist}", [title]
+    words = clean.split()
+    # Bare "artist title" and "title artist" searches both occur in the CLI.
+    return clean, list(dict.fromkeys((" ".join(words[1:]), " ".join(words[:-1])))) if len(words) > 1 else []
 
 
 def cache_matches_song(data, song):
@@ -1718,6 +2199,37 @@ def cached_lyrics(cache_path, song):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None, None
+
+
+def lrc_starts_for_lines(lines, synced_rows):
+    timed = sorted(((stamp, _norm_song(text)) for stamp, text in synced_rows
+                    if stamp is not None and _norm_song(text)), key=lambda pair: pair[0])
+    starts = [None] * len(lines)
+    matcher = difflib.SequenceMatcher(None, [_norm_song(line) for line in lines],
+                                      [key for _, key in timed], autojunk=False)
+    for line, ref, size in matcher.get_matching_blocks():
+        for i in range(size):
+            starts[line + i] = timed[ref + i][0]
+    return starts
+
+
+def hydrate_lrc_starts(cache_path, song, lines, meta):
+    """Refresh a known LRCLIB record without replacing locally verified lyric text."""
+    record = re.match(r"^(\d+)/", str(meta.get("source") or ""))
+    if "lrc_starts" in meta or not record:
+        return meta
+    item = _lrc_request(f"get/{record[1]}", 8)
+    if not isinstance(item, dict):
+        return meta
+    starts = lrc_starts_for_lines(lines, parse_lrc_rows(item.get("syncedLyrics")))
+    meta = {**meta, "lrc_starts": starts}
+    try:
+        write_song_cache(cache_path, song, meta)
+    except OSError as exc:
+        log(f"同步歌词参考缓存写入失败：{exc}", "警告")
+    if any(stamp is not None for stamp in starts):
+        log(f"[LRCLIB] 补齐 {sum(t is not None for t in starts)} 行同步时间参考")
+    return meta
 
 
 def lyric_signature(text, language):
@@ -1793,14 +2305,13 @@ def clean_lrc_lines(item, language):
     return lines
 
 
-def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, language="", asr_words=()):
+def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, language="", asr_words=(),
+                  video_title=""):
     """Rank lyrics by ordered text, local vocal coverage and singable line lengths."""
     cached, data = cached_lyrics(cache_path, song)
     if cached:
         return cached, data
-    items = _lrc_candidates(song)
-    if not items:
-        return None, None
+    primary, title_queries = lrc_queries(song, video_title)
     reference, audio_weights = [], []
     for word, start, end, confidence in asr_words:
         tokens = lyric_signature(word, language)
@@ -1811,7 +2322,44 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
     if not reference:
         reference = lyric_signature(asr_text, language)
     reference_time = sum(audio_weights)
-    best = None
+    def ranked(items):
+        return score_lrc_candidates(items, duration, language, reference, audio_weights, reference_time)
+
+    def qualifies(hit):
+        return hit[0] >= min_score and (not min_score or hit[3]["overlap"] >= min_score * 0.8)
+
+    primary_hits = ranked(_lrc_candidates(primary)) if primary else []
+    qualified = [hit for hit in primary_hits if qualifies(hit)]
+    best = max(qualified, default=None, key=lambda hit: hit[0])
+    if best is None:
+        fallbacks = []
+        for title in title_queries:
+            log(f"LRCLIB 歌名回退查询：{title}", "提示")
+            items = [item for item in _lrc_candidates(title)
+                     if _norm_song(clean_lrc_query(item.get("trackName") or "")) == _norm_song(title)]
+            fallbacks.extend(hit for hit in ranked(items) if qualifies(hit))
+        best = min(fallbacks, default=None, key=lambda hit: (hit[4], -hit[0]))
+    if best is None:
+        if primary_hits:
+            score, _, _, stats, _ = max(primary_hits, key=lambda hit: hit[0])
+            log("LRCLIB 最佳候选综合 %.2f、文本重合 %.2f，证据不足" % (score, stats["overlap"]))
+        return None, None
+    score, it, lines, stats, _ = best
+    data = {"song": song, "language": language, "source": "%s/%s" % (it.get("id"), (it.get("trackName") or "")[:40]),
+            "score": round(score, 3), "lines": lines, "selection_version": LYRIC_SELECTION_VERSION,
+            "selection": stats, "lrc_starts": lrc_starts_for_lines(lines, it.get("synced_rows", []))}
+    try:
+        write_song_cache(cache_path, song, data)
+    except (OSError, ValueError) as exc:
+        log("歌词缓存写入失败：%s" % exc, "警告")
+    log("选定歌词 %s，%d 行，有效字词 %d，文本覆盖 %.1f%%，人声覆盖 %.1f%%，综合 %.3f"
+        % (data["source"], len(lines), stats["effective_chars"], 100 * stats["text_coverage"],
+           100 * stats["vocal_coverage"], score))
+    return lines, data
+
+
+def score_lrc_candidates(items, duration, language, reference, audio_weights, reference_time):
+    ranked = []
     for it in items:
         lines = clean_lrc_lines(it, language)
         flat = [token for line in lines for token in lyric_signature(line, language)]
@@ -1826,8 +2374,12 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
                       + 2 * len(re.findall(r"[a-z0-9]+", line, re.I | re.ASCII)) for line in lines]
         long_lines = sum(max(0, load - 13) for load in line_loads) / max(1, sum(line_loads))
         unsupported = sum(len(re.findall(r"[\u3105-\u312f]", text)) for text in lines) / max(1, sum(line_loads))
-        catalog_duration = float(it.get("duration") or 0)
-        duration_bonus = 0.025 / (1 + abs(catalog_duration - duration) / 12) if catalog_duration and duration else 0
+        try:
+            catalog_duration = float(it.get("duration") or 0)
+        except (ValueError, TypeError):
+            catalog_duration = 0
+        delta = abs(catalog_duration - duration) if 0 < catalog_duration < float("inf") and duration else float("inf")
+        duration_bonus = 0.025 / (1 + delta / 12)
         score = (0.45 * overlap + 0.25 * coverage + 0.30 * time_coverage
                  - 0.45 * long_lines - 0.65 * unsupported + duration_bonus)
         stats = {
@@ -1835,26 +2387,23 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
             "text_coverage": round(coverage, 3), "vocal_coverage": round(time_coverage, 3),
             "matched_vocal_seconds": round(covered_seconds, 2), "long_line_penalty": round(long_lines, 3),
         }
-        if best is None or score > best[0]:
-            best = (score, it, lines, stats)
-    if best is None:
-        return None, None
-    score, it, lines, stats = best
-    if score < min_score or (min_score and stats["overlap"] < min_score * 0.8):
-        log("LRCLIB 最佳候选综合 %.2f、文本重合 %.2f，证据不足，退回 ASR 歌词"
-            % (score, stats["overlap"]))
-        return None, None
-    data = {"song": song, "language": language, "source": "%s/%s" % (it.get("id"), (it.get("trackName") or "")[:40]),
-            "score": round(score, 3), "lines": lines, "selection_version": LYRIC_SELECTION_VERSION,
-            "selection": stats}
+        ranked.append((score, it, lines, stats, delta))
+    return ranked
+
+
+ASR_LYRICS_WARNING = "【歌词降级】LRCLIB 未找到可用歌词，本次字幕基于 ASR，可能有错词。可用 --lyrics <歌词文件> 指定正确歌词后重跑。"
+
+
+def read_manual_lyrics(path):
     try:
-        write_song_cache(cache_path, song, data)
-    except (OSError, ValueError) as exc:
-        log("歌词缓存写入失败：%s" % exc, "警告")
-    log("选定歌词 %s，%d 行，有效字词 %d，文本覆盖 %.1f%%，人声覆盖 %.1f%%，综合 %.3f"
-        % (data["source"], len(lines), stats["effective_chars"], 100 * stats["text_coverage"],
-           100 * stats["vocal_coverage"], score))
-    return lines, data
+        lines = Path(path).expanduser().read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise fail(f"无法读取 --lyrics 文件 {path}：{exc}") from exc
+    clean = [re.sub(r"^(?:\[\d+:\d+(?:\.\d+)?\]\s*)+", "", line.strip()) for line in lines]
+    clean = [line for line in clean if line and not re.fullmatch(r"\[[A-Za-z]+:[^\]]*\]", line)]
+    if not any(any(not ass_unvoiced(ch) for ch in line) for line in clean):
+        raise fail(f"--lyrics 文件没有可用歌词：{path}")
+    return clean
 
 
 def normalize_title(title: str, song: str = "") -> str:
@@ -1959,41 +2508,106 @@ def request_lyrics_and_meta(song, lines, bilingual, budget, cache_dir):
     return parse_lyrics_reply(reply, lines, bilingual)
 
 
+def request_lyrics_or_fallback(song, lines, bilingual, budget, cache_dir, source_url=""):
+    """Use ASR lyrics when DeepSeek is unavailable; this keeps subtitle generation usable offline."""
+    if not deepseek_key_available():
+        reason = "未配置有效 DEEPSEEK_API_KEY"
+        log("[提示] %s，跳过模型校正/翻译，使用 ASR 原词。" % reason)
+        return default_meta(song, source_url), [{"text": line["text"], "trans": ""} for line in lines], reason
+    try:
+        meta, fixed = request_lyrics_and_meta(song, lines, bilingual, budget, cache_dir)
+        return meta, fixed, ""
+    except KtvError as exc:
+        reason = "DeepSeek 调用失败：%s" % exc
+        log("[提示] %s，使用 ASR 原词继续生成字幕。" % reason)
+        return default_meta(song, source_url), [{"text": line["text"], "trans": ""} for line in lines], reason
+
+
 # ----------------------------------------------------------------------------
 # 4) ASS 生成（逐字 \kf 扫色 + 双轨防重叠 + 1.2s 预显）
 # ----------------------------------------------------------------------------
 
 
-def ass_unvoiced(ch):
-    return ch not in "▍❘" and unicodedata.category(ch)[0] in "CPSZ"
+def voiced_spans(text, times):
+    silent = ass_silent_indices(text)
+    return ((i, span) for i, span in enumerate(times)
+            if i < len(text) and span is not None and i not in silent)
+
+
+def voiced_tail_end(text, times, start, end):
+    """Trailing silent symbols may be shown, but cannot prolong the final sweep."""
+    if not text.rstrip() or len(text.rstrip()) - 1 not in ass_silent_indices(text):
+        return end
+    last = next((span for i, span in reversed(list(voiced_spans(text, times))) if span[1] > start), None)
+    return min(end, last[1]) if last is not None else end
+
+
+def tighten_first_voiced_glyph(text, chars, start):
+    spans = list(voiced_spans(text, chars))
+    if len(spans) < 2:
+        return start
+    first_index, (first_start, _) = spans[0]
+    next_start = spans[1][1][0]
+    if next_start - first_start <= 2.0:
+        return start
+    neighbors = [b - a for _, (a, b) in spans[1:5] if 0 < b - a <= 0.6]
+    duration = min(0.45, max(0.12, statistics.median(neighbors) if neighbors else 0.2))
+    adjusted = min(next_start, max(start, next_start - duration))
+    chars[first_index] = (adjusted, next_start)
+    log(f"[起音]「{text[:16]}」首字提前 {next_start - first_start:.2f}s，已贴回下一字前", "提示")
+    return adjusted
+
+
+def repair_sweep_edges(entries, *, acoustic_repair=True):
+    """Remove punctuation timing and reattach a first glyph separated by a false pickup."""
+    for entry in entries:
+        text = entry["text"]
+        chars = entry.get("chars") or []
+        if chars:
+            silent = ass_silent_indices(text)
+            chars = [span if i not in silent else None for i, span in enumerate(chars)]
+            entry["chars"] = chars
+        if acoustic_repair and not entry.get("_boundary_refined"):
+            entry["start"] = tighten_first_voiced_glyph(text, chars, entry["start"])
+        entry["end"] = voiced_tail_end(text, chars, entry["start"], entry["end"])
+    return entries
 
 
 def ass_static_text(text):
+    silent = ass_silent_indices(text)
     return r"{\1c&HFFFFFF&\2c&HFFFFFF&}" + "".join(
-        (r"{\k0}" if ass_unvoiced(ch) else "") + ass_escape(ch) for ch in text
+        (r"{\k0}" if i in silent else "") + ass_escape(ch) for i, ch in enumerate(text)
     )
 
 
-def karaoke_text(text: str, times, sing_start: float, sing_end: float, *, ctc: bool = False) -> str:
+def karaoke_text(text: str, times, sing_start: float, sing_end: float, *, ctc: bool = False,
+                 pause_after=()) -> str:
     if not text:
         return ""
     if not times:
         times = weighted_char_times(text, sing_start, sing_end)
+    sing_end = voiced_tail_end(text, times, sing_start, sing_end)
+    silent = ass_silent_indices(text)
     if ctc:
-        # Assign CTC blank frames between glyphs to the preceding sweep. The
-        # following glyph still starts on its own first aligned token.
+        # Preserve blank-filled CTC sweeps except where the acoustic decoder
+        # identified a pause. Quantize absolute edges to keep the total exact.
         stop = round(sing_end * 100)
         out = []
         for i in range(len(text) - 1, -1, -1):
             ch = text[i]
             span = times[i] if i < len(times) else None
-            if span is None or ass_unvoiced(ch):
+            if span is None or i in silent:
                 # 非发音字符（括号/引号）：\k0 让它瞬间点亮，
                 # 绝不能裸放——否则会被前面的 {\k<wait>} 拖着在预显期间提前变黄
                 out.append("{\\k0}%s" % ass_escape(ch))
                 continue
             begin = min(stop, round(max(sing_start, span[0]) * 100))
-            out.append("{\\kf%d}%s" % (stop - begin, ass_escape(ch)))
+            finish = stop
+            if i in pause_after:
+                finish = min(stop, max(begin, round(span[1] * 100)))
+                if stop > finish:
+                    out.append("{\\k%d}" % (stop - finish))
+            out.append("{\\kf%d}%s" % (finish - begin, ass_escape(ch)))
             stop = begin
         wait = stop - round(sing_start * 100)
         if wait > 0:
@@ -2003,7 +2617,7 @@ def karaoke_text(text: str, times, sing_start: float, sing_end: float, *, ctc: b
     start_cs = round(sing_start * 100)
     total_cs = max(0, round(sing_end * 100) - start_cs)
     bounds = []
-    voiced = [i for i, ch in enumerate(text) if not ass_unvoiced(ch)]
+    voiced = [i for i in range(len(text)) if i not in silent]
     for i in voiced:
         item = times[i] if i < len(times) else None
         t = item[1] if item else sing_start
@@ -2034,9 +2648,11 @@ def _dialogue(layer: int, start: float, end: float, style: str, text: str) -> st
 
 def validate_ass_invariants(entries, ass_text):
     """Reject invalid timing or untagged punctuation before publishing an ASS."""
-    values = sorted((float(e.get("sing_start", e["start"])),
-                     float(e.get("sing_end", e["end"])), e["text"]) for e in entries)
-    for start, end, text in values:
+    values = [(float(e.get("sing_start", e["start"])),
+               float(e.get("sing_end", e["end"])), e["text"]) for e in entries]
+    for entry, (start, end, text) in zip(entries, values):
+        if "sweep_event_start" in entry and (start != entry["start"] or end != entry["end"]):
+            raise fail(f"INV-6 ASS rendering changed singing bounds: {text}")
         if not 0 <= start < end:
             raise fail(f"ASS 体检失败：无效演唱区间「{text}」{start}–{end}")
         if _is_backing_line(text.strip()):
@@ -2056,9 +2672,16 @@ def validate_ass_invariants(entries, ass_text):
         if not mx or not my or int(mx.group(1)) <= 0 or int(my.group(1)) <= 0:
             raise fail("ASS 体检失败：缺少有效的 PlayResX / PlayResY 坐标定义")
         play_res_x, play_res_y = int(mx.group(1)), int(my.group(1))
+        lx = re.search(r"(?m)^LayoutResX:\s*(\d+)\s*$", ass_text)
+        ly = re.search(r"(?m)^LayoutResY:\s*(\d+)\s*$", ass_text)
+        if bool(lx) != bool(ly) or (lx and (int(lx.group(1)), int(ly.group(1))) != (play_res_x, play_res_y)):
+            raise fail("ASS 体检失败：LayoutResX/Y 必须与 PlayResX/Y 一致")
 
     count = 0
     tracks = {"KTV_UP": [], "KTV_DOWN": [], "KTV_MAIN": [], "KTV_TRANS": [], "KTV_NEXT": []}
+    holds = set()
+    sweeps = {(e["sweep_style"], round(e["sweep_event_start"] * 100)): e
+              for e in entries if "sweep_event_start" in e}
     for line in ass_text.splitlines():
         if not line.startswith("Dialogue: "):
             continue
@@ -2072,7 +2695,9 @@ def validate_ass_invariants(entries, ass_text):
         if not body.startswith("{\\"):
             raise fail(f"ASS 体检失败：{style} {start} 行首缺少覆盖标签")
         if style == "KTV_RUBY":
-            pos_match = re.match(r"^\{\\an2\\pos\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)\}", body)
+            pos_match = re.match(
+                r"^\{\\an2\\pos\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)(?:\\[^{}]*)?\}", body
+            )
             if not pos_match:
                 raise fail(f"ASS 体检失败：KTV_RUBY {start} 缺少统一的 \\an2\\pos 坐标锚点")
             rx, ry = float(pos_match.group(1)), float(pos_match.group(2))
@@ -2084,25 +2709,50 @@ def validate_ass_invariants(entries, ass_text):
         white_preview = False
         sung = False
         silent_cs = 0
+        glyph_offset = 0
+        silent = ass_silent_indices("".join(glyphs for _, glyphs in spans))
         for tags, glyphs in spans:
+            silent_here = [glyph_offset + i in silent for i in range(len(glyphs))]
+            glyph_offset += len(glyphs)
             white_preview |= r"\1c&HFFFFFF&\2c&HFFFFFF&" in tags
             if sung:
                 silent_cs += sum(int(cs) for cs in re.findall(r"\\k(\d+)(?:\\|})", tags))
                 if silent_cs > 150:
                     raise fail(f"ASS 体检失败：{style} {start} 句内静默 \\k 超过 1.5 秒")
-            if any(ch not in "▍❘" and not ass_unvoiced(ch) for ch in glyphs):
+            if any(ch not in "▍❘" and not muted for ch, muted in zip(glyphs, silent_here)):
                 sung = sung or bool(re.search(r"\\kf\d+(?:\\|})", tags))
                 silent_cs = 0
             if glyphs and not white_preview and not re.search(r"\\kf?\d+(?:\\|})", tags):
                 raise fail(f"ASS 体检失败：{style} {start} 字形缺少扫色标签：{glyphs}")
-            if any(ass_unvoiced(ch) for ch in glyphs) and not re.search(r"\\k0(?:\\|})", tags):
-                raise fail(f"ASS 体检失败：{style} {start} 标点缺少 \\k0：{glyphs}")
-        if style in tracks:
+            if any(silent_here):
+                sweep = re.findall(r"\\([kK][fF]?)(\d+)(?=\\|})", tags)
+                if ("k", "0") not in sweep:
+                    raise fail(f"ASS 体检失败：{style} {start} 标点缺少 \\k0：{glyphs}")
+                if any(int(cs) for _, cs in sweep):
+                    raise fail(f"ASS 体检失败：{style} {start} 标点扫色必须为零时长：{glyphs}")
+        if style == "KTV_MAIN_PRE":
+            tracks["KTV_MAIN"].append((centiseconds(start), centiseconds(end)))
+        elif style in tracks:
             tracks[style].append((centiseconds(start), centiseconds(end)))
+        key = (style, centiseconds(start))
+        if fields[0] == "Dialogue: 2" and key in sweeps:
+            cue = sweeps.pop(key)
+            total = sum(int(cs) for cs in re.findall(r"\\kf?(\d+)(?=\\|})", body))
+            finish = round(cue["sing_end"] * 100)
+            hold = centiseconds(end) - finish
+            if total != finish - key[1] or not 0 <= hold <= SWEEP_HOLD_CS:
+                raise fail(f"ASS 体检失败：{style} {start} 扫色时长或尾字定格不合法")
+            if hold:
+                holds.add(key)
     for style, spans in tracks.items():
         spans.sort()
         if any(top[1] > bottom[0] for top, bottom in zip(spans, spans[1:])):
             raise fail(f"ASS 体检失败：{style} 同轨显示区间重叠")
+        if any((style, top[0]) in holds and bottom[0] - top[1] < SAME_TRACK_GAP_CS
+               for top, bottom in zip(spans, spans[1:])):
+            raise fail(f"ASS 体检失败：{style} 尾字定格后同轨间隔不足 0.02 秒")
+    if sweeps:
+        raise fail("ASS 体检失败：缺少对应的扫色事件")
     if not values or not count:
         raise fail("ASS 体检失败：没有可用的演唱区间或 KTV 事件")
     log(f"[ASS 体检] 100% 通过 · {len(values)} 个演唱区间 · "
@@ -2131,6 +2781,16 @@ def ruby_tokens(text: str):
     try:
         for item in _kakasi.convert(text):
             orig = item.get("orig") or ""
+            # Keep ruby boundaries when pykakasi joins a phrase incorrectly.
+            override = _kakasi_boundary_override(text, pos, orig)
+            if override:
+                offset = 0
+                for word, reading in override:
+                    if re.search(r"[\u4e00-\u9fff]", word):
+                        out.append((pos + offset, word, reading, len(word)))
+                    offset += len(word)
+                pos += len(orig)
+                continue
             hira = contextual_japanese_reading(orig, item.get("hira") or orig, text[:pos], text[pos + len(orig):])
             kpos = [j for j, ch in enumerate(orig) if "\u4e00" <= ch <= "\u9fff"]
             if orig and hira != orig and kpos:
@@ -2152,7 +2812,27 @@ def ruby_tokens(text: str):
     return out
 
 
-_WIN_FONTS = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+def ruby_phrase_centers(text: str, tokens, font, font_scale: float = 1.0, play_res_x: int | None = None):
+    """Return each ruby token's center using KTV_MAIN's measured glyph advances."""
+    play_res_x = PLAY_RES_X if play_res_x is None else play_res_x
+    prefix_widths = [_text_width(font, text[:i]) for i in range(len(text) + 1)]
+    spacing = 1  # KTV_MAIN ASS style uses Spacing=1.
+    line_width = (prefix_widths[-1] + spacing * max(0, len(text) - 1)) * font_scale
+    line_left_x = (play_res_x - line_width) / 2.0
+    centers = []
+    for idx, _orig, kana, klen in tokens:
+        if idx < 0 or klen <= 0 or idx + klen > len(text):
+            continue
+        advance = prefix_widths[idx] + spacing * idx
+        phrase_width = (prefix_widths[idx + klen] - prefix_widths[idx]
+                        + spacing * max(0, klen - 1))
+        center_x = round(line_left_x + (advance + phrase_width / 2.0) * font_scale)
+        centers.append((idx, kana, center_x))
+    return centers
+
+
+_WINDOWS_DIR = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+_WIN_FONTS = Path(_WINDOWS_DIR) / "Fonts" if _WINDOWS_DIR else PROJECT_ROOT / "fonts"
 _FONT_FILES = {
     "microsoft yahei": str(_WIN_FONTS / "msyh.ttc"),
     "微软雅黑": str(_WIN_FONTS / "msyh.ttc"),
@@ -2194,13 +2874,37 @@ def _text_width(font_obj, text: str) -> float:
         return 0.0
 
 
-def calibrate_font_scale(ffmpeg: str, font: str, font_size: int, cache_dir: Path) -> float:
+def lyric_line_scale(
+    text: str, font: str, font_size: int, font_scale: float = 1.0, play_res_x: int | None = None,
+) -> float:
+    """Scale a lyric line uniformly when its measured width exceeds 90% of the canvas."""
+    measured = _pil_font(font, font_size)
+    if not measured:
+        return 1.0
+    width = (_text_width(measured, text) + max(0, len(text) - 1)) * font_scale
+    safe_width = (PLAY_RES_X if play_res_x is None else play_res_x) * 0.90
+    return min(1.0, safe_width / width) if width > 0 else 1.0
+
+
+def ass_scale_tags(scale: float) -> str:
+    percent = max(1, min(100, int(round(scale * 100))))
+    return "\\fscx%d\\fscy%d" % (percent, percent) if percent < 100 else ""
+
+
+def calibrate_font_scale(
+    ffmpeg: str, font: str, font_size: int, cache_dir: Path,
+    play_res_x: int | None = None, play_res_y: int | None = None,
+) -> float:
     """用 ffmpeg 真渲一行全角字，量出 libass 实际宽度 / PIL 度量宽度 的比例。
 
     字体被 fontconfig 替换时两者会差 15% 以上，注音就会偏；这里一次性标定并缓存。
     """
+    play_res_x = PLAY_RES_X if play_res_x is None else play_res_x
+    play_res_y = PLAY_RES_Y if play_res_y is None else play_res_y
     probe = "国国国国国国国国国国"
-    key = "font_scale_%s_%d.txt" % (re.sub(r"[^0-9A-Za-z]", "", font) or "font", font_size)
+    key = "font_scale_%s_%d_%dx%d.txt" % (
+        re.sub(r"[^0-9A-Za-z]", "", font) or "font", font_size, play_res_x, play_res_y
+    )
     cache = cache_dir / key
     try:
         if cache.exists():
@@ -2216,7 +2920,8 @@ def calibrate_font_scale(ffmpeg: str, font: str, font_size: int, cache_dir: Path
     if pil_w <= 0:
         return 1.0
     ass = (
-        f"[Script Info]\nScriptType: v4.00+\nPlayResX: {PLAY_RES_X}\nPlayResY: {PLAY_RES_Y}\n\n"
+        f"[Script Info]\nScriptType: v4.00+\nPlayResX: {play_res_x}\nPlayResY: {play_res_y}\n"
+        f"LayoutResX: {play_res_x}\nLayoutResY: {play_res_y}\n\n"
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
         "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
@@ -2229,7 +2934,7 @@ def calibrate_font_scale(ffmpeg: str, font: str, font_size: int, cache_dir: Path
     try:
         tmp_ass.write_text(ass, encoding="utf-8-sig")
         res = run_cmd([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-                       "-i", f"color=c=black:s={PLAY_RES_X}x{PLAY_RES_Y}:d=1", "-vf", "subtitles=%s" % tmp_ass.name,
+                       "-i", f"color=c=black:s={play_res_x}x{play_res_y}:d=1", "-vf", "subtitles=%s" % tmp_ass.name,
                        "-frames:v", "1", "-y", tmp_png.name], cwd=cache_dir, echo=False, check=False)
         if res.rc != 0 or not tmp_png.exists():
             return 1.0
@@ -2261,6 +2966,18 @@ COUNTDOWN_MIN_GAP = 10.0  # 旧规则（竖线仅段首）
 COUNTDOWN_GAP = 4.0       # 相邻句间隔≥它 或 首句起唱≥3.5s → 出 3-2-1 竖线
 COUNTDOWN_BEAT = 1.0      # 每根竖线 1 秒
 COUNTDOWN_BARS = "▍▍▍ "  # 三根竖线 + 空格
+SWEEP_HOLD_CS = 15
+SAME_TRACK_GAP_CS = 2
+
+
+def sweep_display_end(end, next_start=None, duration=None):
+    sweep_cs = round(end * 100)
+    limit = sweep_cs + SWEEP_HOLD_CS
+    if next_start is not None:
+        limit = min(limit, round(next_start * 100) - SAME_TRACK_GAP_CS)
+    if duration is not None:
+        limit = min(limit, round(duration * 100))
+    return max(sweep_cs, limit) / 100
 
 
 INTERLUDE_MIN = 2.0
@@ -2275,10 +2992,10 @@ def split_seized_windows(entries):
     for i in range(len(es) - 1):
         cur, nxt = es[i], es[i + 1]
         a, b = float(cur["start"]), float(cur["end"])
-        sig = max(1, len([c for c in (cur.get("text") or "") if c not in PUNCT and not c.isspace()]))
+        sig = max(1, sum(not ass_unvoiced(c) for c in (cur.get("text") or "")))
         if (b - a) / sig >= 0.09 or float(nxt["start"]) > b + 0.15:
             continue
-        sig2 = max(1, len([c for c in (nxt.get("text") or "") if c not in PUNCT and not c.isspace()]))
+        sig2 = max(1, sum(not ass_unvoiced(c) for c in (nxt.get("text") or "")))
         total = float(nxt["end"]) - a
         if total <= 0.3:
             continue
@@ -2293,24 +3010,18 @@ def split_seized_windows(entries):
     return entries
 
 
-def detect_interlude_silences(wav_path, min_len=INTERLUDE_MIN, ratio=INTERLUDE_RATIO, hop=0.02):
-    """用纯人声 RMS 包络找 ≥min_len 的纯伴奏间奏段（20ms 一帧）。
+def detect_interlude_silences(wav_path, min_len=INTERLUDE_MIN, ratio=INTERLUDE_RATIO):
+    """Use the same 20 ms human-vocal envelope as the MMS_FA timing phases."""
+    import numpy as np
 
-    阈值 = 全曲「人声活跃帧」中位数 × ratio；返回 [(start, end), ...]。
-    """
     try:
-        import numpy as np
-
-        data, sr = read_wav_mono(wav_path)
+        activity = (wav_path if isinstance(wav_path, VocalActivityProfile)
+                    else VocalActivityProfile(*read_wav_mono(wav_path)))
     except Exception as exc:
         log("[提示] 间奏检测跳过（读音频失败：%s）" % exc, "提示")
         return []
-    hop_n = max(1, int(sr * hop))
-    nfr = len(data) // hop_n
-    if nfr <= 0:
-        return []
-    frames = data[: nfr * hop_n].reshape(nfr, hop_n)
-    rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
+    rms, hop = activity.rms, activity.hop
+    nfr = len(rms)
     active = rms[rms > 0.01]
     if active.size < 10:
         return []
@@ -2370,9 +3081,10 @@ def push_out_of_interludes(entries, wav_path, interludes, min_span=1.5, hop=0.02
     pushed = 0
     for e in entries:
         chars = e.get("chars") or []
-        if not chars:
+        first = next(voiced_spans(e["text"], chars), None)
+        if first is None:
             continue
-        s0 = float(chars[0][0])
+        s0 = float(first[1][0])
         target = None
         for a, b in interludes:
             if a - 0.05 <= s0 < b:
@@ -2390,7 +3102,8 @@ def push_out_of_interludes(entries, wav_path, interludes, min_span=1.5, hop=0.02
         delta = voice - s0
         if delta <= 0.0:
             continue
-        e["chars"] = [(float(a) + delta, float(b) + delta) for a, b in chars]
+        e["chars"] = [(float(span[0]) + delta, float(span[1]) + delta) if span is not None else None
+                      for span in chars]
         e["start"] = float(e["start"]) + delta
         e["end"] = float(e["end"]) + delta
         pushed += 1
@@ -2399,8 +3112,18 @@ def push_out_of_interludes(entries, wav_path, interludes, min_span=1.5, hop=0.02
     return entries
 
 
-def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, title: str, font_scale: float = 1.0) -> str:
+def build_ass(
+    entries, *, mode: str, font: str, font_size: int, lead: float, title: str,
+    font_scale: float = 1.0, play_res_x: int | None = None, play_res_y: int | None = None,
+    duration: float | None = None,
+) -> str:
     """entries: [{text, trans, start, end, chars:[(s,e)...]}]"""
+    play_res_x = PLAY_RES_X if play_res_x is None else int(play_res_x)
+    play_res_y = PLAY_RES_Y if play_res_y is None else int(play_res_y)
+    if play_res_x <= 0 or play_res_y <= 0:
+        raise fail("ASS 画布尺寸必须大于 0")
+    margin_scale = play_res_x / 1920.0
+    margin = lambda value: max(0, round(value * margin_scale))
     lines = []
     lines.append("[Script Info]")
     lines.append("; 由 ktv_pipeline.py 自动生成（时间戳全部来自本地 forcible alignment）")
@@ -2409,8 +3132,10 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
     lines.append("WrapStyle: 2")
     lines.append("ScaledBorderAndShadow: yes")
     lines.append("YCbCr Matrix: TV.709")
-    lines.append(f"PlayResX: {PLAY_RES_X}")
-    lines.append(f"PlayResY: {PLAY_RES_Y}")
+    lines.append(f"PlayResX: {play_res_x}")
+    lines.append(f"PlayResY: {play_res_y}")
+    lines.append(f"LayoutResX: {play_res_x}")
+    lines.append(f"LayoutResY: {play_res_y}")
     lines.append("")
     lines.append("[V4+ Styles]")
     lines.append(
@@ -2421,64 +3146,66 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
     outline = 4
     shadow = 2
     roll_margins = {"KTV_UP": 300, "KTV_DOWN": 140}
-    ruby_px = max(20, int(font_size * 0.42)) if mode == "roll" else max(22, int(font_size * 0.44))
+    m60, m80, m120 = margin(60), margin(80), margin(120)
+    ruby_px = max(20, int(font_size * 0.42)) if mode == "roll" else max(20, int(font_size * 0.42))
     ruby_outline = ruby_shadow = 2
     next_font_size = max(30, int(font_size * 0.92))
     if mode == "bilingual":
         lines.append(
-            "Style: KTV_MAIN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,60,60,150,1"
-            % (font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow)
+            "Style: KTV_MAIN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,150,1"
+            % (font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, m60, m60)
         )
         lines.append(
-            "Style: KTV_TRANS,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,60,60,52,1"
-            % (font, max(28, int(font_size * 0.62)), ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, 2, 2)
+            "Style: KTV_TRANS,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,52,1"
+            % (font, max(28, int(font_size * 0.62)), ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, 2, 2, m60, m60)
         )
     elif mode == "roll":
         for _name, _mv in roll_margins.items():
             lines.append(
-                "Style: %s,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,60,60,%d,1"
-                % (_name, font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, _mv)
+                "Style: %s,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,%d,1"
+                % (_name, font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW,
+                   outline, shadow, m60, m60, _mv)
             )
         for _name, _mv in roll_margins.items():
             lines.append(
-                "Style: %s_PRE,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,3,2,2,60,60,%d,1"
-                % (_name, font, font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, _mv)
+                "Style: %s_PRE,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,3,2,2,%d,%d,%d,1"
+                % (_name, font, font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, m60, m60, _mv)
             )
         lines.append(
-            "Style: KTV_COUNT,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,6,4,5,60,60,0,1"
-            % (font, int(font_size * 1.5), ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW)
+            "Style: KTV_COUNT,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,6,4,5,%d,%d,0,1"
+            % (font, int(font_size * 1.5), ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, m60, m60)
         )
     elif mode == "next":
         lines.append(
-            "Style: KTV_MAIN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,60,60,300,1"
-            % (font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow)
+            "Style: KTV_MAIN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,300,1"
+            % (font, font_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, m60, m60)
         )
         lines.append(
-            "Style: KTV_MAIN_PRE,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,60,60,300,1"
-            % (font, font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow)
+            "Style: KTV_MAIN_PRE,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,300,1"
+            % (font, font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, m60, m60)
         )
         lines.append(
-            "Style: KTV_NEXT,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,60,60,140,1"
-            % (font, next_font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, 3, 2)
+            "Style: KTV_NEXT,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,140,1"
+            % (font, next_font_size, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, 3, 2, m60, m60)
         )
         lines.append(
-            "Style: KTV_COUNT,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,6,4,5,60,60,0,1"
-            % (font, int(font_size * 1.5), ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW)
+            "Style: KTV_COUNT,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,6,4,5,%d,%d,0,1"
+            % (font, int(font_size * 1.5), ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, m60, m60)
         )
     else:
         up_size = font_size
         lines.append(
-            "Style: KTV_UP,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,7,120,80,740,1"
-            % (font, up_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow)
+            "Style: KTV_UP,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,7,%d,%d,740,1"
+            % (font, up_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, m120, m80)
         )
         lines.append(
-            "Style: KTV_DOWN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,9,80,120,930,1"
-            % (font, up_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow)
+            "Style: KTV_DOWN,%s,%d,%s,%s,%s,%s,-1,0,0,0,100,100,1,0,1,%d,%d,9,%d,%d,930,1"
+            % (font, up_size, ASS_HIGHLIGHT, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, outline, shadow, m80, m120)
         )
-    if mode in ("bilingual", "roll", "next"):
+    if mode in ("bilingual", "roll", "next", "alternating"):
         lines.append(
-            "Style: KTV_RUBY,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,60,60,0,1"
-            % (font, ruby_px, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, ruby_outline, ruby_shadow)
+            "Style: KTV_RUBY,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,0,1"
+            % (font, ruby_px, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, ruby_outline, ruby_shadow, m60, m60)
         )
     lines.append("")
     lines.append("[Events]")
@@ -2491,6 +3218,7 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
     def _emit_ruby(
         e, text: str, start: float, end: float, *, margin_v: int = main_mv,
         main_px: int = font_size, main_outline: int = outline, char_offset: int = 0, x_shift: float = 0.0,
+        line_scale: float = 1.0,
     ) -> None:
         toks = e.get("ruby_tokens") or []
         if not toks:
@@ -2503,80 +3231,136 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
                 _pil_font_warned.add(warn_key)
                 log("[警告] 无法用 Pillow 加载字体 %r，本次已跳过汉字注音（请确认已安装 Pillow 且字体在系统字体表内）" % font, "警告")
             return
-        char_w = [_text_width(big, ch) for ch in text]
-        total_w = (sum(char_w) + max(0, len(text) - 1)) * font_scale
-        x0 = (PLAY_RES_X - total_w) / 2.0 + x_shift
+        position_tokens = [(idx + char_offset, orig, kana, klen)
+                           for idx, orig, kana, klen in toks]
+        canvas_center = play_res_x / 2.0
+        centers = {
+            idx: (kana, round(canvas_center + (x + x_shift - canvas_center) * line_scale))
+            for idx, kana, x in ruby_phrase_centers(text, position_tokens, big, font_scale, play_res_x)
+        }
+        positioned = sorted((idx, kana, x) for idx, (kana, x) in centers.items())
+        ruby_scales = {}
+        for order, (idx, kana, x) in enumerate(positioned):
+            neighbors = []
+            if order:
+                neighbors.append(x - positioned[order - 1][2])
+            if order + 1 < len(positioned):
+                neighbors.append(positioned[order + 1][2] - x)
+            if neighbors:
+                available = max(1.0, min(neighbors) - 4.0)
+                ink_width = _text_width(small, kana) * font_scale * line_scale
+                ruby_scales[idx] = min(100, max(1, int(100 * available / max(ink_width, 1.0))))
         # Measure ink from the bottom anchor used by ASS. Include both
         # outlines and the ruby shadow when reserving the visible gap.
-        main_top = PLAY_RES_Y - margin_v + big.getbbox(text, anchor="ld")[1] - main_outline
-        for idx, _, kana, klen in toks:
-            idx = idx + char_offset
-            advance = sum(char_w[:idx]) + idx
-            kanji_w = sum(char_w[idx:idx + klen]) + klen - 1
-            x = round(x0 + (advance + kanji_w / 2) * font_scale)
-            ruby_bottom = small.getbbox(kana, anchor="ld")[3] + ruby_outline + ruby_shadow
-            y = main_top - gap_px - ruby_bottom
+        main_top = play_res_y - margin_v + big.getbbox(text, anchor="ld")[1] * line_scale - main_outline * line_scale
+        for idx, _, kana, _klen in toks:
+            token_idx = idx + char_offset
+            if token_idx not in centers:
+                continue
+            kana, x = centers[token_idx]
+            ruby_bottom = (small.getbbox(kana, anchor="ld")[3] + ruby_outline + ruby_shadow) * line_scale
+            y = main_top - gap_px * line_scale - ruby_bottom
+            scale_x = int(round(100 * line_scale * ruby_scales.get(token_idx, 100) / 100.0))
+            scale_y = int(round(100 * line_scale))
+            scale_tag = ("\\fscx%d\\fscy%d" % (scale_x, scale_y)
+                         if scale_x < 100 or scale_y < 100 else "")
             lines.append(
                 _dialogue(
                     3,
                     start,
                     end,
                     "KTV_RUBY",
-                    "{\\an2\\pos(%d,%d)}%s" % (x, y, ass_static_text(kana)),
+                    "{\\an2\\pos(%d,%d)%s}%s" % (x, y, scale_tag, ass_static_text(kana)),
                 )
             )
 
     ordered = sorted(entries, key=lambda e: e["start"])
+
+    def roll_preview(i, track_release=0.0):
+        start = float(ordered[i]["start"])
+        previous = float(ordered[i - 1]["end"]) if i else 0.0
+        same_end = float(ordered[i - 2]["end"]) if i >= 2 else 0.0
+        same_release = same_end
+        if i >= 2:
+            intervening_start = float(ordered[i - 1]["start"])
+            if intervening_start - same_end < COUNTDOWN_GAP:
+                same_release = min(intervening_start, same_end + 1.0)
+        if i >= 2:
+            same_release = max(same_release, track_release + 0.02)
+        countdown = start - previous >= (COUNTDOWN_GAP if i else 3.5)
+        if countdown:
+            return min(start, max(same_release, same_end + 0.1, start - 3.5)), True
+        return min(start, max(same_release, same_end + 0.05, start - lead)), False
+
+    display_metadata = []
     for i, e in enumerate(ordered):
         text = (e.get("text") or "").strip()
         if not text:
             continue
         start = max(0.0, float(e["start"]))
         ctc = bool(e.get("_ctc_timed"))
-        end = float(e["end"])
         chars = e.get("chars")
+        end = float(e["end"])
+        end = voiced_tail_end(text, chars or [], start, end)
+        event_start = start
+        pauses = e.get("_boundary_pauses", ())
+        sweep = karaoke_text(text, chars, start, end, ctc=ctc, pause_after=pauses)
+        next_index = i + (2 if mode in {"alternating", "roll"} else 1)
+        next_start = float(ordered[next_index]["start"]) if next_index < len(ordered) else None
+        if mode == "roll" and next_start is not None:
+            next_start = roll_preview(next_index)[0]
+        display_end = sweep_display_end(end, next_start, duration)
 
         if mode == "bilingual":
             style = "KTV_MAIN"
+            main_scale = lyric_line_scale(text, font, font_size, font_scale, play_res_x)
+            main_scale_tags = ass_scale_tags(main_scale)
+            main_anchor = "{\\an2\\pos(%d,%d)%s}" % (
+                play_res_x // 2, play_res_y - 150, main_scale_tags
+            )
             prev_end = track_end.get("KTV_MAIN", 0.0)
             pre = max(0.0, start - lead)
             if pre < prev_end + 0.02:
                 pre = prev_end + 0.02
             show_pre = start - pre >= 0.12
             if show_pre:
-                lines.append(_dialogue(1, pre, start, style, "{\\fad(180,0)}" + ass_static_text(text)))
+                lines.append(_dialogue(
+                    1, pre, start, style,
+                    "{\\an2\\pos(%d,%d)\\fad(180,0)%s}" % (play_res_x // 2, play_res_y - 150, main_scale_tags)
+                    + ass_static_text(text),
+                ))
             appear_start = pre if show_pre else start
-            lines.append(_dialogue(2, start, end, style, karaoke_text(text, chars, start, end, ctc=ctc)))
-            track_end["KTV_MAIN"] = end
+            lines.append(_dialogue(
+                2, start, display_end, style, main_anchor + sweep
+            ))
+            track_end["KTV_MAIN"] = display_end
 
-            _emit_ruby(e, text, appear_start, end)
+            _emit_ruby(e, text, appear_start, display_end, line_scale=main_scale)
 
             trans = (e.get("trans") or "").strip()
             if trans:
+                trans_scale = lyric_line_scale(trans, font, max(28, int(font_size * 0.62)), font_scale, play_res_x)
+                trans_scale_tags = ass_scale_tags(trans_scale)
                 t_start = pre if show_pre else start
                 t_start = max(t_start, track_end.get("KTV_TRANS", 0.0) + 0.02)
                 t_end = max(t_start + 0.3, end)
-                lines.append(_dialogue(2, t_start, t_end, "KTV_TRANS", ass_static_text(trans)))
+                lines.append(_dialogue(
+                    2, t_start, t_end, "KTV_TRANS",
+                    "{\\an2\\pos(%d,%d)%s}" % (play_res_x // 2, play_res_y - 52, trans_scale_tags)
+                    + ass_static_text(trans),
+                ))
                 track_end["KTV_TRANS"] = t_end
         elif mode == "roll":
-            name = "KTV_UP" if (i % 2 == 0) else "KTV_DOWN"
+            style = name = "KTV_UP" if (i % 2 == 0) else "KTV_DOWN"
             mv = roll_margins[name]
-            prev_end_same = float(ordered[i - 2]["end"]) if i >= 2 else 0.0
-            prev_gap = start - float(ordered[i - 1]["end"]) if i > 0 else start
-
-            need_count = (i == 0 and start >= 3.5) or (i > 0 and prev_gap >= COUNTDOWN_GAP)
-            beat = COUNTDOWN_BEAT
+            main_scale = lyric_line_scale(text, font, font_size, font_scale, play_res_x)
+            main_scale_tags = ass_scale_tags(main_scale)
+            appear_start, need_count = roll_preview(i, track_end[name])
+            event_start = appear_start
+            available_cs = round(start * 100) - round(appear_start * 100)
             if need_count:
-                avail = start - (prev_end_same if i >= 2 else 0.0)
-                if avail < 3 * beat + 0.4:
-                    beat = max(0.5, (avail - 0.4) / 3.0)
-
-            if need_count:
-                # 长间奏后：先清屏放 BGM，开唱前 3.5s 才出现并走竖线倒计时
-                appear_start = max(track_end[name], prev_end_same + 0.1, start - 3.5)
-                appear_start = min(appear_start, start)
-                beat_cs = max(50, int(round(beat * 100)))
-                wait_cs = max(0, round(start * 100) - round(appear_start * 100) - 3 * beat_cs)
+                beat_cs = min(round(COUNTDOWN_BEAT * 100), available_cs // 3)
+                wait_cs = available_cs - 3 * beat_cs
                 bars = COUNTDOWN_BARS
                 prefix = ""
                 if wait_cs > 0:
@@ -2585,29 +3369,33 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
                     "".join("{\\kf%d}%s" % (beat_cs, ch) for ch in bars if ch != " ")
                     + "{\\k0} "
                 )
-                body = prefix + karaoke_text(text, chars, start, end, ctc=ctc)
+                body = prefix + ("{%s}" % main_scale_tags if main_scale_tags else "") \
+                    + sweep
                 big = _pil_font(font, font_size)
                 x_shift = (_text_width(big, bars) * 0.85 + len(bars)) * font_scale / 2 if big else 0.0
             else:
-                # 普通连续句：最多提前 1.2s 出现，绝不把十几秒后的歌词挂在屏幕上干等
-                appear_start = max(track_end[name], prev_end_same + 0.05, start - lead)
-                appear_start = min(appear_start, start)
-                wait_cs = max(0, round(start * 100) - round(appear_start * 100))
-                body = karaoke_text(text, chars, start, end, ctc=ctc)
+                wait_cs = available_cs
+                body = ("{%s}" % main_scale_tags if main_scale_tags else "") \
+                    + sweep
                 if wait_cs > 0:
                     body = "{\\k%d}" % wait_cs + body
                 x_shift = 0.0
 
             # Anchor the track itself so libass collision handling cannot move
             # the lyric away from its separately positioned ruby events.
-            nxt_start = float(ordered[i + 1]["start"]) if i + 1 < len(ordered) else end
-            disp_end = end if nxt_start - end >= COUNTDOWN_GAP else max(end, min(nxt_start, end + 1.0))
-            position = "{\\an2\\pos(%d,%d)}" % (PLAY_RES_X // 2, PLAY_RES_Y - mv)
-            lines.append(_dialogue(2, appear_start, disp_end, name, position + body))
-            _emit_ruby(e, text, appear_start, disp_end, margin_v=mv, x_shift=x_shift)
-            track_end[name] = disp_end
+            if not ctc and i + 1 < len(ordered) and float(ordered[i + 1]["start"]) - end >= COUNTDOWN_GAP:
+                display_end = round(end * 100) / 100  # Legacy roll clears before a fallback countdown.
+            position = "{\\an2\\pos(%d,%d)}" % (play_res_x // 2, play_res_y - mv)
+            lines.append(_dialogue(2, appear_start, display_end, name, position + body))
+            _emit_ruby(e, text, appear_start, display_end, margin_v=mv, x_shift=x_shift, line_scale=main_scale)
+            track_end[name] = display_end
         elif mode == "next":
             style = "KTV_MAIN"
+            main_scale = lyric_line_scale(text, font, font_size, font_scale, play_res_x)
+            main_scale_tags = ass_scale_tags(main_scale)
+            main_anchor = "{\\an2\\pos(%d,%d)%s}" % (
+                play_res_x // 2, play_res_y - 300, main_scale_tags
+            )
             prev_end = track_end.get("KTV_MAIN", 0.0)
             pre = max(0.0, start - lead)
             if pre < prev_end + 0.02:
@@ -2618,21 +3406,29 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
                 # 长间奏之后的段首：三根竖线各 1 秒扫过去，扫完正好起唱（不再另发普通卡拉OK事件）
                 bar_start = max(0.0, start - 3.0)
                 appear_start = max(0.0, start - (3.5 if ctc else 3.0))
+                event_start = appear_start
                 bars = "❘❘❘"
                 bar_times = [(bar_start, bar_start + 1.0), (bar_start + 1.0, bar_start + 2.0), (bar_start + 2.0, start)]
                 all_chars = bar_times + list(chars or [])
-                lines.append(_dialogue(2, appear_start, end, style,
-                                       karaoke_text(bars + text, all_chars, appear_start, end, ctc=ctc)))
-                _emit_ruby(e, bars + text, appear_start, end, margin_v=300, char_offset=3)
+                lines.append(_dialogue(2, appear_start, display_end, style,
+                                       main_anchor
+                                       + karaoke_text(bars + text, all_chars, appear_start, end, ctc=ctc,
+                                                      pause_after={idx + len(bars) for idx in pauses})))
+                _emit_ruby(e, bars + text, appear_start, display_end, margin_v=300, char_offset=3,
+                           line_scale=main_scale)
             else:
                 show_pre = start - pre >= 0.12
                 appear_start = pre if show_pre else start
                 if show_pre:
-                    lines.append(_dialogue(1, pre, start, "KTV_MAIN_PRE", ass_static_text(text)))
-                    _emit_ruby(e, text, pre, start, margin_v=300)
-                lines.append(_dialogue(2, start, end, style, karaoke_text(text, chars, start, end, ctc=ctc)))
-                _emit_ruby(e, text, start, end, margin_v=300)
-            track_end["KTV_MAIN"] = end
+                    lines.append(_dialogue(1, pre, start, "KTV_MAIN_PRE",
+                                           main_anchor
+                                           + ass_static_text(text)))
+                    _emit_ruby(e, text, pre, start, margin_v=300, line_scale=main_scale)
+                lines.append(_dialogue(2, start, display_end, style,
+                                       main_anchor
+                                       + sweep))
+                _emit_ruby(e, text, start, display_end, margin_v=300, line_scale=main_scale)
+            track_end["KTV_MAIN"] = display_end
 
             nxt = ordered[i + 1] if i + 1 < len(ordered) else None
             nxt_text = ((nxt or {}).get("text") or "").strip()
@@ -2647,11 +3443,21 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
                     n_start = start
                     n_end = n_next_start
                 if n_end > n_start + 0.05:
-                    lines.append(_dialogue(4, n_start, n_end, "KTV_NEXT", ass_static_text(nxt_text)))
-                    _emit_ruby(nxt, nxt_text, n_start, n_end, margin_v=140, main_px=next_font_size, main_outline=3)
+                    next_scale = lyric_line_scale(nxt_text, font, next_font_size, font_scale, play_res_x)
+                    next_scale_tags = ass_scale_tags(next_scale)
+                    lines.append(_dialogue(
+                        4, n_start, n_end, "KTV_NEXT",
+                        "{\\an2\\pos(%d,%d)%s}" % (play_res_x // 2, play_res_y - 140, next_scale_tags)
+                        + ass_static_text(nxt_text),
+                    ))
+                    _emit_ruby(nxt, nxt_text, n_start, n_end, margin_v=140, main_px=next_font_size,
+                               main_outline=3, line_scale=next_scale)
 
         else:
-            name = "KTV_UP" if (i % 2 == 0) else "KTV_DOWN"
+            style = name = "KTV_UP" if (i % 2 == 0) else "KTV_DOWN"
+            mv = roll_margins[name]
+            main_scale = lyric_line_scale(text, font, font_size, font_scale, play_res_x)
+            main_scale_tags = ass_scale_tags(main_scale)
             prev_end = track_end.get(name, 0.0)
             pre = max(0.0, start - lead)
             if pre < prev_end + 0.02:
@@ -2659,12 +3465,25 @@ def build_ass(entries, *, mode: str, font: str, font_size: int, lead: float, tit
             show_pre = start - pre >= 0.12
             appear_start = pre if show_pre else start
             if show_pre:
-                lines.append(_dialogue(1, pre, start, name, "{\\fad(180,0)}" + ass_static_text(text)))
-            lines.append(_dialogue(2, start, end, name, karaoke_text(text, chars, start, end, ctc=ctc)))
-            track_end[name] = end
-        e["appear_start"], e["sing_start"], e["sing_end"] = appear_start, start, end
+                lines.append(_dialogue(1, pre, start, name,
+                                       "{\\an2\\pos(%d,%d)\\fad(180,0)%s}"
+                                       % (play_res_x // 2, play_res_y - mv, main_scale_tags)
+                                       + ass_static_text(text)))
+            lines.append(_dialogue(2, start, display_end, name,
+                                   "{\\an2\\pos(%d,%d)%s}"
+                                   % (play_res_x // 2, play_res_y - mv, main_scale_tags)
+                                   + sweep))
+            _emit_ruby(e, text, appear_start, display_end, margin_v=mv, line_scale=main_scale)
+            track_end[name] = display_end
+        display_metadata.append((e, appear_start, start, end, event_start, style, display_end))
 
-    return "\n".join(lines) + "\n"
+    ass = "\n".join(lines) + "\n"
+    # Publish display metadata after rendering. Alignment never reads or writes
+    # these ASS-only bounds, and the original cue and glyph times stay intact.
+    for e, appear, start, end, event_start, style, display_end in display_metadata:
+        e.update(appear_start=appear, sing_start=start, sing_end=end,
+                 sweep_event_start=event_start, sweep_style=style, display_end=display_end)
+    return ass
 
 
 # ----------------------------------------------------------------------------
@@ -2747,25 +3566,16 @@ def extract_cover(ffmpeg: str, video: Path, out_jpg: Path, duration: float):
 
 
 def default_biliup_cookie() -> str:
+    _load_local_env()
     env = os.environ.get("BILIUP_COOKIE", "").strip()
     if env:
-        return env
-    local = Path(__file__).resolve().parent / "cookies.json"
-    return str(local) if local.exists() else ""
+        return str(project_path(env))
+    local = PROJECT_ROOT / "cookies.json"
+    return str(local) if local.is_file() else ""
 
 
 def find_biliup():
-    for name in ("biliup", "biliup.exe"):
-        p = shutil.which(name)
-        if p:
-            return p
-    env = os.environ.get("BILIUP_BIN")
-    if env and Path(env).exists():
-        return env
-    local = Path(__file__).resolve().parent / "bin" / "biliup.exe"
-    if local.exists():
-        return str(local)
-    return None
+    return which_tool("biliup", "BILIUP_BIN")
 
 
 def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime: int, cookie, dry_run: bool,
@@ -2809,7 +3619,7 @@ def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime:
     if not exe:
         raise fail(
             "未找到 biliup（biliup-rs）。先安装：https://github.com/biliup/biliup-rs/releases\n"
-            "下载 biliup.exe 放进 PATH，然后执行 `biliup login` 扫码登录。\n"
+            "将 biliup.exe 放进项目 bin 目录，再按 PORTABLE_SETUP.md 扫码登录。\n"
             "本次要执行的命令是：\n  %s" % " ".join(cmd)
         )
     res = run_cmd(cmd, echo=True, check=False)
@@ -2838,17 +3648,46 @@ def language_code(value):
     return {"japanese": "ja", "chinese": "zh", "english": "en"}.get(code, code)
 
 
+def resolve_subtitle_mode(requested: str, entries):
+    """Resolve auto/bilingual only when at least one non-empty translation exists."""
+    if requested in ("bilingual", "auto"):
+        if any((entry.get("trans") or "").strip() for entry in entries):
+            return "bilingual", "已取得译文"
+        return "alternating", "没有可用译文，回退为 KTV_UP/KTV_DOWN 双行交替"
+    return requested, "按请求模式运行"
+
+
+DEFAULT_ALIGNER_CKPT = PROJECT_ROOT / "models" / "song-mms-v2.pt"
+
+
+def resolve_aligner_checkpoint(requested=None):
+    if requested is not None and str(requested).casefold() == "baseline":
+        return None
+    if requested:
+        path = Path(requested).expanduser()
+    else:
+        preferred = DEFAULT_ALIGNER_CKPT.with_name("song-mms-v3.pt")
+        path = preferred if preferred.is_file() else DEFAULT_ALIGNER_CKPT
+    if path.is_file():
+        return path.resolve()
+    if requested:
+        log(f"找不到 MMS_FA 微调权重 {path}，使用原版 MMS_FA", "警告")
+    return None
+
+
 def pipeline(args, *, budget=None) -> dict:
+    _prepare_runtime()
     t0 = time.time()
+    aligner_ckpt = resolve_aligner_checkpoint(getattr(args, "aligner_ckpt", None))
     ffmpeg = require_tool(
         "ffmpeg",
         "FFMPEG_BIN",
-        "先安装 ffmpeg 并加入 PATH（Windows 推荐 winget install Gyan.FFmpeg），或设置环境变量 FFMPEG_BIN。",
+        "请将完整版 ffmpeg.exe 放在项目 bin 目录，或设置 FFMPEG_BIN。",
     )
     ffprobe = require_tool(
         "ffprobe",
         "FFPROBE_BIN",
-        "ffprobe 通常随 ffmpeg 一起安装，请确认 ffprobe 也在 PATH 里。",
+        "请将 ffprobe.exe 和 ffmpeg.exe 一起放在项目 bin 目录。",
     )
     if budget is None:
         budget = ApiBudget(2)
@@ -2899,6 +3738,9 @@ def pipeline(args, *, budget=None) -> dict:
     duration = probe_duration(ffprobe, video)
     if duration <= 0:
         raise fail("无法读取视频时长，文件可能损坏：%s" % video)
+    video_w, video_h = probe_video_resolution(ffprobe, video)
+    play_res_x, play_res_y = ass_canvas_for_video(video_w, video_h)
+    log("[画布] 视频 %dx%d → ASS PlayRes %dx%d" % (video_w, video_h, play_res_x, play_res_y))
     log("视频时长 %s" % fmt_mmss(duration))
 
     wav = work / "audio.wav"
@@ -2916,9 +3758,13 @@ def pipeline(args, *, budget=None) -> dict:
         except (KtvError, OSError) as exc:
             log("人声分离失败，ASR 将使用原音频：%s" % exc, "警告")
     asr_audio = vocals or wav
-    use_lrc = args.lyrics_source in ("lrc", "auto")
+    lyrics_path = getattr(args, "lyrics", None)
+    use_lrc = not lyrics_path and args.lyrics_source in ("lrc", "auto")
     lyrics_cache = work / "lyrics_source.json"
-    lrc_lines, lrc_meta = cached_lyrics(lyrics_cache, song) if use_lrc else (None, None)
+    if lyrics_path:
+        lrc_lines, lrc_meta = read_manual_lyrics(lyrics_path), {"source": str(lyrics_path)}
+    else:
+        lrc_lines, lrc_meta = cached_lyrics(lyrics_cache, song) if use_lrc else (None, None)
     if use_lrc and lyrics_cache.exists() and not lrc_lines:
         log("歌词缓存的歌名、歌词或评分版本校验未通过，重新获取歌词", "提示")
     lang_code = language_code(args.language or (lrc_meta or {}).get("language"))
@@ -2949,12 +3795,27 @@ def pipeline(args, *, budget=None) -> dict:
             lrc_lines, lrc_meta = pick_lrc_text(
                 song, duration, asr_text, lyrics_cache,
                 min_score=0.0 if args.lyrics_source == "lrc" else 0.45,
-                language=lang_code, asr_words=asr_anchor_words(result),
+                language=lang_code, asr_words=asr_anchor_words(result), video_title=video.stem,
             )
 
+    warnings = []
+    lyrics_source_used = "manual" if lyrics_path else "lrclib" if lrc_lines else "asr"
+    if use_lrc and not lrc_lines:
+        warnings.append(ASR_LYRICS_WARNING)
+        log(ASR_LYRICS_WARNING, "警告")
+    lyrics_fallback_reason = ""
     if lrc_lines:
+        if use_lrc:
+            lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
         log("[信息] 使用歌词文本：%s" % lrc_meta.get("source", "?"))
         fixed = [{"text": t, "trans": ""} for t in lrc_lines]
+        starts = lrc_meta.get("lrc_starts")
+        if isinstance(starts, list) and len(starts) == len(fixed):
+            for line, stamp in zip(fixed, starts):
+                if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                    line["lrc_start"] = stamp
+        if use_lrc:
+            fixed = drop_lrc_title_credit(fixed, song)
         meta = default_meta(song, source_url)
         log("采用现成歌词文本 %d 行（跳过模型校正）" % len(fixed))
     elif offline_text:
@@ -2962,8 +3823,11 @@ def pipeline(args, *, budget=None) -> dict:
         fixed = [{"text": ln["text"], "trans": ""} for ln in rough]
         log("[离线] 跳过歌词模型调用，直接用 ASR 原文")
     else:
-        emit("api", "第 %d 次模型调用：校正歌词 + 生成投稿元数据" % (budget.calls + 1))
-        meta, fixed = request_lyrics_and_meta(song, rough, bilingual, budget, args.cache_dir)
+        if deepseek_key_available():
+            emit("api", "第 %d 次模型调用：校正歌词 + 生成投稿元数据" % (budget.calls + 1))
+        meta, fixed, lyrics_fallback_reason = request_lyrics_or_fallback(
+            song, rough, bilingual, budget, args.cache_dir, source_url
+        )
         empty = sum(1 for f in fixed if _sig_count(f["text"]) == 0)
         if empty:
             raise fail("模型返回的歌词里有 %d 行是空的（原文不是这样的），拒绝生成空字幕。请重试。" % empty)
@@ -2992,7 +3856,12 @@ def pipeline(args, *, budget=None) -> dict:
     entries = None
     alignment = "stable_ts"
     interludes = []
+    activity = None
     if lang_code in {"ja", "zh", "en"}:
+        from ja_ctc import AlignerCheckpointError
+        if not aligner_ckpt:
+            log("MMS_FA 使用原版基线权重")
+
         emit("align", f"{lang_code} 强制对齐：本地 ASR 锚点 + 分段 MMS_FA CTC")
         try:
             from ja_ctc import TARGET_WINDOW_MAX, align_lyrics, missing_english_refrain_anchors
@@ -3004,7 +3873,8 @@ def pipeline(args, *, budget=None) -> dict:
                 raise fail("缺少可用的 Demucs 人声")
             has_vocal_transcript = asr_audio == vocals and result is not None
             asr_audio = vocals
-            interludes = detect_interlude_silences(vocals)
+            activity = VocalActivityProfile(*read_wav_mono(vocals))
+            interludes = detect_interlude_silences(activity)
             anchors = []
             if duration > TARGET_WINDOW_MAX:
                 try:
@@ -3017,7 +3887,15 @@ def pipeline(args, *, budget=None) -> dict:
                     anchors = asr_anchor_words(result)
                 except Exception as exc:
                     log(f"本地 ASR 粗锚点不可用：{exc}", "警告")
-            texts = [line["text"] for line in fixed]
+            # Pure musical-note markers have no phonemes and make MMS_FA reject
+            # the entire Japanese batch. They are not sung captions, so leave them
+            # out of CTC rather than forcing every real lyric line to stable-ts.
+            ctc_fixed = [line for line in fixed
+                         if not re.fullmatch(r"[♪♫\s]+", (line.get("text") or "").strip())]
+            skipped_markers = len(fixed) - len(ctc_fixed)
+            if skipped_markers:
+                log("[对齐] MMS_FA 跳过 %d 行纯音乐符号（无可对齐音素）" % skipped_markers)
+            texts = [line["text"] for line in ctc_fixed]
             missing = (missing_english_refrain_anchors(texts, anchors)
                        if lang_code == "en" and anchors and args.asr_model in {"tiny", "base", "small"} else 0)
             if missing:
@@ -3037,13 +3915,18 @@ def pipeline(args, *, budget=None) -> dict:
             # Release Whisper weights before putting the acoustic model on GPU.
             model = None
             release_cuda_memory()
-            seams = detect_interlude_silences(vocals, min_len=0.10 if lang_code == "en" else 0.18)
-            entries = align_lyrics(fixed, vocals, interludes, read_wav=read_wav_mono,
+            seams = detect_interlude_silences(activity, min_len=0.10 if lang_code == "en" else 0.18)
+            entries = align_lyrics(ctc_fixed, vocals, interludes, read_wav=read_wav_mono,
                                    device=device, log=log, language=lang_code, asr_words=anchors,
-                                   seam_silences=seams)
+                                   seam_silences=seams, collect_metrics=True, activity=activity,
+                                   **({"echo_gate_db": args.echo_gate_db}
+                                      if getattr(args, "echo_gate_db", None) is not None else {}),
+                                   **({"checkpoint": aligner_ckpt} if aligner_ckpt else {}))
             if entries:
                 alignment = "mms_fa"
                 log("MMS_FA 对齐完成：%d 行" % len(entries))
+        except AlignerCheckpointError as exc:
+            raise fail(str(exc)) from exc
         except Exception as exc:
             log(f"MMS_FA 对齐失败，回退 stable-ts（{type(exc).__name__}）：{exc}", "警告")
     else:
@@ -3073,21 +3956,35 @@ def pipeline(args, *, budget=None) -> dict:
         model = None
         release_cuda_memory()
 
-    entries = trim_tail_silence(entries, asr_audio)
+    offset = getattr(args, "offset", 0.0)
     tail_stats = None
-    if alignment == "stable_ts":
+    if alignment == "mms_fa":
+        smoothed = smooth_low_confidence_sweeps(entries, activity, language=lang_code)
+        if smoothed:
+            log(f"[扫色] {smoothed} 句按发音单位平滑")
+        smooth_short_char_spans(entries, minimum=0.05)
+        repair_sweep_edges(entries, acoustic_repair=False)
+        entries = shift_ctc_timeline(entries, offset, duration)
+        issues = audit_timeline(entries, duration, activity, lang_code, offset=offset)
+    else:
+        vocal_timing_audio = vocals or asr_audio
+        entries = trim_to_vocal_activity(entries, vocal_timing_audio)
+        entries = smooth_short_char_spans(entries)
+        entries = trim_tail_silence(entries, vocal_timing_audio)
         entries = push_out_of_interludes(entries, asr_audio, interludes)
         entries = split_seized_windows(entries)
-    if vocals:
-        tail_stats = extend_tail_by_vocals(entries, vocals)
-        log("[尾字] 顺延 %d 句，时长中位数 %.3fs → %.3fs" % (
-            tail_stats["extended"], tail_stats["median_before"], tail_stats["median_after"],
-        ))
-    entries, issues = postprocess_entries(entries, getattr(args, "offset", 0.0))
-    entries = [e for e in entries if e["end"] > e["start"]]
+        if vocals:
+            tail_stats = extend_tail_by_vocals(entries, vocals)
+            log("[尾字] 顺延 %d 句，时长中位数 %.3fs → %.3fs" % (
+                tail_stats["extended"], tail_stats["median_before"], tail_stats["median_after"],
+            ))
+        entries, issues = postprocess_entries(entries, offset)
+        entries = repair_sweep_edges(entries)
+        entries = enforce_no_overlap([e for e in entries if e["end"] > e["start"]])
+        issues.extend(audit_timeline(entries, duration, activity, lang_code, offset=offset))
     if not entries:
         raise fail("应用 --offset 后没有可显示的歌词。")
-    entries = enforce_no_overlap(entries)
+    report_timeline_health(issues)
 
     if args.furigana != "off" and lang_code != "zh" and (args.furigana == "on" or lang_code == "ja"):
         got = 0
@@ -3105,19 +4002,16 @@ def pipeline(args, *, budget=None) -> dict:
             log("[提示] 未生成注音：pykakasi 缺失或文本无汉字", "提示")
 
     want = args.mode
-    if want in ("next", "roll"):
-        mode_effective = want
-    elif want in ("bilingual", "auto"):
-        bilingual = True
-        mode_effective = "bilingual" if any(e["trans"] for e in entries) else "alternating"
-    else:
-        mode_effective = "alternating"
-    if want in ("bilingual", "auto") and mode_effective == "alternating":
-        log("[提示] 模型没给出翻译，自动落到交错单语模式", "提示")
+    mode_effective, mode_reason = resolve_subtitle_mode(want, entries)
+    if lyrics_fallback_reason and want in ("bilingual", "auto"):
+        mode_reason = lyrics_fallback_reason
+    log("[字幕模式] 最终生效：%s（%s）" % (mode_effective, mode_reason))
 
     font_scale = 1.0
     if any(e.get("ruby_tokens") for e in entries):
-        font_scale = calibrate_font_scale(ffmpeg, args.font, args.font_size, work)
+        font_scale = calibrate_font_scale(
+            ffmpeg, args.font, args.font_size, work, play_res_x=play_res_x, play_res_y=play_res_y
+        )
         if abs(font_scale - 1.0) > 0.02:
             log("[信息] 字体度量校准系数 %.3f（libass 渲染与 PIL 度量不一致，已校正注音位置）" % font_scale)
 
@@ -3129,6 +4023,9 @@ def pipeline(args, *, budget=None) -> dict:
         lead=args.lead,
         title=meta.get("title") or song,
         font_scale=font_scale,
+        play_res_x=play_res_x,
+        play_res_y=play_res_y,
+        duration=duration,
     )
     validate_ass_invariants(entries, ass_text)
     ass_file = work / "ktv.ass"
@@ -3142,10 +4039,30 @@ def pipeline(args, *, budget=None) -> dict:
                 "appear_start": round(e["appear_start"], 3),
                 "sing_start": round(e["sing_start"], 3),
                 "sing_end": round(e["sing_end"], 3),
+                "display_end": e["display_end"],
                 "word_timed": bool(e.get("_word_timed")),
+                "timing_fallback": bool(e.get("_timing_fallback")),
                 "ctc_window": e.get("_ctc_window"),
                 "ctc_repair_window": e.get("_ctc_repair_window"),
+                **({"ctc_order_repair_window": e["_ctc_order_repair_window"]}
+                   if e.get("_ctc_order_repair_window") else {}),
+                "lrc_start": e.get("lrc_start"),
+                "lrc_repair_window": e.get("_lrc_repair_window"),
+                "lrc_before_repair": e.get("_lrc_before_repair"),
                 "ctc_raw_chars": e.get("_ctc_raw_chars"),
+                "ctc_confidence": e.get("_ctc_confidence"),
+                "ctc_frame_confidence": e.get("_ctc_frame_confidence"),
+                "sweep_smoothed": bool(e.get("_sweep_smoothed")),
+                "timeline_reallocated": bool(e.get("_timeline_reallocated")),
+                "lrc_reference": e.get("_lrc_reference"),
+                "sweep_before_smoothing": e.get("_sweep_before_smoothing"),
+                "ctc_tear_repair_window": e.get("_ctc_tear_repair_window"),
+                "ctc_before_tear_repair": e.get("_ctc_before_tear_repair"),
+                "ctc_onset_repair_window": e.get("_ctc_onset_repair_window"),
+                "ctc_before_onset_repair": e.get("_ctc_before_onset_repair"),
+                "ctc_tear_fallback": bool(e.get("_ctc_tear_fallback")),
+                **({"boundary_refined": True} if e.get("_boundary_refined") else {}),
+                **({"boundary_pauses_after": sorted(e["_boundary_pauses"])} if e.get("_boundary_pauses") else {}),
                 "chars": [[round(span[0], 3), round(span[1], 3)] if span is not None else None
                           for span in e.get("chars") or []],
             }
@@ -3153,17 +4070,25 @@ def pipeline(args, *, budget=None) -> dict:
         ], ensure_ascii=False, indent=1), encoding="utf-8",
     )
     log("字幕写入：%s（%d 行）" % (ass_file, ass_text.count("Dialogue:")))
-    report_timeline_health(issues)
 
+    result_fields = {
+        "lyrics_source": lyrics_source_used,
+        "warnings": warnings,
+        "timeline_warnings": issues,
+        "aligner_checkpoint": str(aligner_ckpt) if aligner_ckpt and alignment == "mms_fa" else None,
+    }
     (work / "meta.json").write_text(
         json.dumps(
             {
                 "song": song,
                 "source": source_url,
                 "video": str(video),
+                "video_resolution": [video_w, video_h],
+                "ass_resolution": [play_res_x, play_res_y],
                 "mode": mode_effective,
                 "interludes": interludes,
                 "alignment": alignment,
+                **result_fields,
                 "language": lang_code,
                 "tail_stats": tail_stats,
                 "font": args.font,
@@ -3185,6 +4110,7 @@ def pipeline(args, *, budget=None) -> dict:
             "ok": True, "song": song, "source": source_url, "video": str(video), "ass": str(ass_file),
             "alignment": alignment, "tail_stats": tail_stats, "lines": len(entries),
             "api_calls": budget.calls, "elapsed_sec": round(time.time() - t0, 1),
+            **result_fields,
         }
 
     nvenc = detect_nvenc(ffmpeg) if args.video_encoder == "auto" else args.video_encoder == "nvenc"
@@ -3233,6 +4159,7 @@ def pipeline(args, *, budget=None) -> dict:
         "mode": mode_effective,
         "lines": len(entries),
         "alignment": alignment,
+        **result_fields,
         "tail_stats": tail_stats,
         "elapsed_sec": round(elapsed, 1),
         "api_calls": budget.calls,
@@ -3317,6 +4244,13 @@ def nonnegative_int(text):
     return value
 
 
+def echo_gate_db_arg(value):
+    db = float(value)
+    if not -float("inf") < db <= 0:
+        raise argparse.ArgumentTypeError("expected a finite, nonpositive relative RMS threshold (dB)")
+    return db
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ktv_pipeline.py",
@@ -3326,10 +4260,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("song", nargs="?", default="", help="歌名（留空则必须给 --video）")
     p.add_argument("--video", default="", help="本地视频文件：给了就跳过搜索与下载")
     p.add_argument("--ass-only", action="store_true", help="生成并校验 ASS，跳过视频压制与上传")
-    p.add_argument("--outdir", default="output", help="输出目录")
-    p.add_argument("--mode", choices=["roll", "next", "bilingual", "alternating", "auto"], default="roll",
-                   help="roll=双轨轮流扫色（默认）；next=上行当前句扫色、下行预览下一句；"
-                        "bilingual=上行原词、下行译文；alternating=奇偶交错单轨；auto=有译文就双语")
+    p.add_argument("--outdir", default=str(PROJECT_ROOT / "output"), help="输出目录")
+    p.add_argument("--mode", choices=["roll", "next", "bilingual", "alternating", "auto"], default="alternating",
+                   help="alternating=KTV_UP/KTV_DOWN 双行交替（默认）；roll=含倒计时的双轨交替；"
+                        "next=上行当前句、下行预览；bilingual=上行原词、下行译文（无译文时回退）；"
+                        "auto=有译文就双语，否则双行交替")
     p.add_argument("--furigana", choices=["auto", "off", "on"], default="auto",
                    help="日语汉字注音：auto=检测到日语就加（默认）；off=不加；on=强制加")
     p.add_argument("--font", default="SimHei",
@@ -3343,6 +4278,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false",
                    help="跳过 ASR 前的 Demucs 人声分离")
     p.add_argument("--asr-model", default="medium", help="Whisper 模型：tiny/base/small/medium/large-v3")
+    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认优先 v3、其次 v2；baseline 使用原版）")
+    p.add_argument("--echo-gate-db", type=echo_gate_db_arg, help="v3 尾音 RMS 相对门限（默认 -12 dB）")
     p.add_argument("--asr-device", choices=["auto", "cpu"], default="auto", help="auto=有 CUDA 用 GPU")
     p.add_argument("--language", default="", help="歌词语言（如 ja/zh/en），留空自动检测")
     p.add_argument("--max-height", type=nonnegative_int, default=1080,
@@ -3354,12 +4291,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cookies-from-browser", default="", help="yt-dlp 读取浏览器 Cookie，如 chrome/edge/firefox")
     p.add_argument("--lyrics-source", choices=["auto", "lrc", "asr"], default="auto",
                    help="歌词文本来源：lrc=lrclib 纯文本；asr=语音识别；auto=优先 lrclib，失败退回 ASR。时间轴来自本地对齐")
+    p.add_argument("--lyrics", type=Path, help="UTF-8 纯文本或 LRC 歌词文件，优先于自动检索；时间轴仍由本地对齐")
     p.add_argument("--strict-vad", action="store_true",
                    help="收紧人声过滤（vad_threshold=0.5 / only_voice_freq / suppress_silence / min_word_dur=0.08）；默认关闭以保持旧时间轴")
     p.add_argument("--offset", type=float, default=0.0,
                    help="全局时间偏移（秒），负数=字幕整体提前；默认 0 不做补偿，需要治慢半拍时再显式给负值")
     p.add_argument("--offline-text", action="store_true", help="完全不调用模型：歌词=ASR原文、元数据=本地生成")
-    p.add_argument("--cache-dir", default=str(Path(__file__).with_name(".ktv_cache")),
+    p.add_argument("--cache-dir", default=str(PROJECT_ROOT / ".ktv_cache"),
                    help="模型响应缓存目录（命中则不重复消耗 token）")
     p.add_argument("--upload", action="store_true", help="压制完成后调用 biliup 上传（默认不上传）")
     p.add_argument("--dry-run-upload", action="store_true", help="只打印上传命令，不真的上传")

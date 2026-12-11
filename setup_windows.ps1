@@ -1,0 +1,186 @@
+# Windows x64 setup. Run from any directory with powershell.exe -NoProfile -ExecutionPolicy Bypass -File <path>.
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$Root = $PSScriptRoot
+$Venv = Join-Path $Root '.venv'
+$VenvPython = Join-Path $Venv 'Scripts\python.exe'
+$Report = Join-Path $Root 'setup_windows.log'
+
+function Invoke-Checked {
+    param([string]$Executable, [string[]]$Arguments)
+    & $Executable @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Executable failed with exit code $LASTEXITCODE."
+    }
+}
+
+function Find-Python {
+    param([string]$PreferredMinor)
+    $probe = 'import platform, sys; sys.exit(1) if sys.version_info[:2] not in {(3, 12), (3, 13)} or platform.machine().upper() not in {"AMD64", "X86_64"} or sys.maxsize <= 2**32 else print(sys.executable)'
+    $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+    $candidates = @()
+    if ($launcher) {
+        $versions = @($PreferredMinor, '3.13', '3.12') |
+            Where-Object { $_ -in @('3.12', '3.13') } | Select-Object -Unique
+        foreach ($version in $versions) {
+            $candidates += @{Exe = $launcher.Source; Prefix = @("-$version")}
+        }
+    }
+    if ($python) {
+        $candidates += @{Exe = $python.Source; Prefix = @()}
+    }
+    foreach ($candidate in $candidates) {
+        $exe = $candidate.Exe
+        $prefix = $candidate.Prefix
+        try {
+            $resolved = $probe | & $exe @prefix -X utf8 - 2>$null
+        }
+        catch {
+            continue
+        }
+        if ($LASTEXITCODE -eq 0 -and $resolved -and (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            return $resolved
+        }
+    }
+    throw 'Install CPython 3.12 or 3.13 x64 from python.org and enable the Python launcher (py.exe) or add python.exe to PATH.'
+}
+
+Push-Location -LiteralPath $Root
+$originalEncoding = [Console]::OutputEncoding
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$startedTranscript = $false
+try {
+    Start-Transcript -LiteralPath $Report | Out-Host
+    $startedTranscript = $true
+
+    Write-Host '[1/6] Checking Python and NVIDIA driver'
+    $venvConfig = Join-Path $Venv 'pyvenv.cfg'
+    $previousMinor = ''
+    if (Test-Path -LiteralPath $venvConfig -PathType Leaf) {
+        $old = Select-String -LiteralPath $venvConfig -Pattern '^version\s*=\s*(3\.\d+)' | Select-Object -First 1
+        if ($old) { $previousMinor = $old.Matches[0].Groups[1].Value }
+    }
+    $BasePython = Find-Python $previousMinor
+    Invoke-Checked $BasePython @('--version')
+    $gpu = Get-Command nvidia-smi.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $gpu) {
+        throw 'nvidia-smi.exe is missing. Install or update the NVIDIA display driver before running setup.'
+    }
+    Invoke-Checked $gpu.Source @('--query-gpu=name,driver_version,memory.total', '--format=csv')
+
+    Write-Host '[2/6] Preparing the project virtual environment'
+    if ($previousMinor) {
+        $current = 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' | & $BasePython -
+        if ($previousMinor -ne $current) {
+            throw 'The existing .venv uses another Python minor version. Move that folder out of the checkout and rerun setup.'
+        }
+    }
+    # venv rewrites pyvenv.cfg and activation scripts for this machine and directory.
+    Invoke-Checked $BasePython @('-m', 'venv', $Venv)
+
+    Write-Host '[3/6] Installing PyTorch CUDA 12.8 and locked dependencies'
+    Invoke-Checked $VenvPython @('-m', 'pip', '--disable-pip-version-check', 'install',
+        '--index-url', 'https://download.pytorch.org/whl/cu128',
+        'torch==2.8.0+cu128', 'torchaudio==2.8.0+cu128')
+    Invoke-Checked $VenvPython @('-m', 'pip', '--disable-pip-version-check', 'install',
+        '-r', (Join-Path $Root 'requirements.txt'))
+    Invoke-Checked $VenvPython @('-m', 'pip', 'check')
+
+    Write-Host '[4/6] Checking CUDA, model and bundled tools'
+    $check = @"
+import importlib.metadata
+import re
+import subprocess
+import sys
+
+import torch
+import torchaudio
+import ktv_pipeline as ktv
+
+errors = []
+if torch.version.cuda != "12.8" or not torch.cuda.is_available():
+    errors.append("CUDA 12.8 unavailable. Check the NVIDIA driver and the cu128 wheels.")
+else:
+    print(f"torch {torch.__version__}; torchaudio {torchaudio.__version__}; GPU {torch.cuda.get_device_name(0)}")
+    if torch.ones(1, device="cuda").item() != 1:
+        errors.append("CUDA tensor self-test failed.")
+
+model = ktv.PROJECT_ROOT / "models" / "song-mms-v3.pt"
+if not model.is_file() or model.stat().st_size == 0:
+    errors.append("Missing models/song-mms-v3.pt.")
+else:
+    print(f"v3 checkpoint: {model.name} ({model.stat().st_size:,} bytes)")
+
+def inspect(tool, *args):
+    result = subprocess.run([tool, *args], cwd=ktv.PROJECT_ROOT, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", timeout=20)
+    return result.stdout
+
+for name, option in (("ffmpeg", "-version"), ("ffprobe", "-version"), ("biliup", "--version")):
+    tool = ktv.bundled_tool(name)
+    if not tool:
+        errors.append(f"Missing bin/{name}.exe.")
+        continue
+    try:
+        print(f"{tool}: {inspect(tool, option).splitlines()[0]}")
+        if name == "ffmpeg":
+            if not re.search(r"\blibx264\b", inspect(tool, "-hide_banner", "-encoders")):
+                errors.append("bin/ffmpeg.exe lacks the libx264 encoder.")
+            if not re.search(r"^\s*\S+\s+ass\s", inspect(tool, "-hide_banner", "-filters"), re.M):
+                errors.append("bin/ffmpeg.exe lacks the libass subtitle filter.")
+    except (IndexError, OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"bin/{name}.exe could not run: {exc}")
+
+runtime_args = ktv.ytdlp_runtime_args()
+runtime_ok = False
+for spec in runtime_args[2::2]:
+    name, _, exe = spec.partition(":")
+    minimum = (2, 3) if name == "deno" else (22, 0)
+    try:
+        version = inspect(exe, "--version").splitlines()[0]
+        match = re.search(r"(\d+)\.(\d+)", version)
+        if match and tuple(map(int, match.groups())) >= minimum:
+            runtime_ok = True
+            print(f"{exe}: {version}")
+    except (IndexError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not verify {name}: {exc}")
+if not runtime_ok:
+    errors.append("Missing a supported JS runtime. Copy bin/deno.exe (2.3+) or install Node.js 22+.")
+print(f"yt-dlp {importlib.metadata.version('yt-dlp')}; yt-dlp-ejs {importlib.metadata.version('yt-dlp-ejs')}")
+if not (ktv._WIN_FONTS / "simhei.ttf").is_file():
+    print("Font note: install the Windows Simplified Chinese supplemental fonts for the default SimHei layout.")
+for message in errors:
+    print(f"[ERROR] {message}")
+sys.exit(bool(errors))
+"@
+    $check | & $VenvPython -X utf8 - | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Production self-check failed. See the messages above and PORTABLE_SETUP.md.'
+    }
+
+    Write-Host '[5/6] Preparing .env'
+    $envFile = Join-Path $Root '.env'
+    if (-not (Test-Path -LiteralPath $envFile)) {
+        Copy-Item -LiteralPath (Join-Path $Root '.env.example') -Destination $envFile
+    }
+
+    Write-Host '[6/6] Running pytest'
+    Invoke-Checked $VenvPython @('-m', 'pytest', '-q')
+    Write-Host "Setup passed. Report: $Report"
+}
+catch {
+    Write-Host "Setup failed: $($_.Exception.Message)"
+    Write-Host "Report: $Report"
+    exit 1
+}
+finally {
+    if ($startedTranscript) {
+        Stop-Transcript | Out-Host
+    }
+    [Console]::OutputEncoding = $originalEncoding
+    Pop-Location
+}

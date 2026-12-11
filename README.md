@@ -7,7 +7,7 @@
 3. 压制好的成品 `output/<歌名>_KTV.mp4` + 封面 `output/<歌名>_cover.jpg`
 4. 可选：自动投稿到 B 站（`biliup`）
 
-> **默认双行版式**使用 `roll`，上下轨轮流扫色。日语汉字上方显示假名注音，长间奏清屏，开唱前 3.5 秒显示三根倒计时竖线。
+> **默认双行版式**使用 `alternating`，上下轨轮流扫色。日语汉字上方显示假名注音，可用 `--mode roll` 启用倒计时。
 
 > **成本控制铁律**：字幕时间轴、毫秒数、`.ass` 全部由本地工具 + 确定性 Python 计算，大模型只做「改错字 / 出译文 / 起标题标签」，**每首歌最多 2 次 `deepseek-chat` 调用**，绝不使用 `deepseek-reasoner`，System Prompt 固定不变以命中前缀缓存。
 
@@ -18,43 +18,21 @@
 ```powershell
 python auto_ktv.py "米津玄師 Lemon"
 python auto_ktv.py --batch songs.txt
-python auto_ktv.py "YOASOBI アイドル" --video "D:/MV/Idol.mp4" --ass-only --offline-text
+python auto_ktv.py "YOASOBI アイドル" --video "media/Idol.mp4" --ass-only --offline-text
 ```
 
 歌单每行一首歌。MCP 客户端可调用 `run_ktv_workflow`，参数示例为 `{"song_query":"YOASOBI アイドル","language":"ja"}`。默认生成压制成品，`--ass-only` 或 `"ass_only":true` 只生成并校验 ASS。
 
-## 1. 安装（Windows，约 5 分钟）
+## 1. Windows 安装与迁移
 
-```bat
-:: 1) 依赖
-pip install -r requirements.txt
+按[迁移指南](PORTABLE_SETUP.md)复制项目、`bin\` 和 `models\`。使用 PowerShell 运行装机脚本，安装锁定依赖并自动验收。
 
-:: 2) ffmpeg（必须带 libass）
-winget install yt-dlp.FFmpeg
-
-:: 3) 上传用（不上传可跳过）——要的是 biliup-rs 的 biliup.exe，不是 pip 的 biliup 包
-::    项目 bin\ 目录已自带 bin\biliup.exe，run.bat 会自动设 BILIUP_BIN
-bin\biliup.exe login
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
+.\.venv\Scripts\python.exe ktv_pipeline.py --self-test
 ```
 
-API key 三种给法，优先级从高到低（歌名搜索、改歌词、上传文案都要用）：
-
-```bat
-setx DEEPSEEK_API_KEY sk-xxxx      :: ① 环境变量，永久生效（重开窗口）
-:: ② 项目根目录 .env   一行：DEEPSEEK_API_KEY=sk-xxxx
-:: ③ 项目根目录 key.txt 一行：DEEPSEEK_API_KEY=sk-xxxx
-```
-`--offline-text` 不需要 key。上传前还需 `bin\biliup.exe login` 扫码一次。
-
-自检（不需要网络、不花钱，10 秒出结果）：
-
-```bat
-python ktv_pipeline.py --self-test
-```
-
-自检通过会打印 `自检通过`，并在 `output\self_test\` 生成两个模式的 `.ass` + 烧好字幕的 `.mp4` + 一帧截图。
-
----
+离线压制自检会在 `output\self_test\` 生成两个版式的 ASS、MP4 和一张截图。
 
 ## 2. 配置
 
@@ -62,14 +40,14 @@ python ktv_pipeline.py --self-test
 
 日语使用 `pykakasi`，混排中的独立大写字母按日语字母名对齐，例如 `B → bii`。中文使用 `pypinyin` 无声调拼音，英文字符直接进入词表。句尾短字按人声衰减延长。ASS 写出前校验演唱区间、同轨显示区间、扫色标签及句内超过 1.5 秒的静默。
 
-首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0，安装命令见 `requirements.txt`。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
+首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 
-快速运行离线测试使用 `python -m pip install pytest` 和 `python -m pytest -q`。
+装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑测试。
 
 | 环境变量 | 必需 | 说明 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | 选歌/改词时需要 | <https://platform.deepseek.com/> 申请；`--offline-text` 模式不需要 |
-| `BILIUP_BIN` | 可选 | `biliup` 不在 PATH 时，指定可执行文件完整路径 |
+| `BILIUP_BIN` | 可选 | 项目 `bin\` 缺少上传器时，可指定备用路径 |
 | `BILIUP_COOKIE` | 可选 | 等价于 `--biliup-cookie` |
 
 ```bat
@@ -80,7 +58,7 @@ setx DEEPSEEK_API_KEY sk-xxxxxxxx
 B 站登录（只做一次，扫码）：
 
 ```bat
-biliup login
+.\bin\biliup.exe -u cookies.json login
 ```
 
 扫码成功后会写入 `cookies.json`（`biliup` 会打印保存位置）。之后 `--upload` 直接复用 cookie，不用再登录。
@@ -104,29 +82,29 @@ biliup login
 
 ```bat
 :: 路径直接放第一个参数，等价于 --video
-python ktv_pipeline.py D:\MV\song.mp4
+python ktv_pipeline.py media\song.mp4
 
 :: 歌名（需要 DEEPSEEK_API_KEY，2 次调用）
 python ktv_pipeline.py "夜に駆ける"
 
 :: 本地视频（不需要搜索，仍会调用 1 次改歌词）
-python ktv_pipeline.py --video D:\MV\song.mp4
+python ktv_pipeline.py --video media\song.mp4
 
 :: 完全零调用：只用 ASR 原文 + 自动标题，一分钱不花
-python ktv_pipeline.py --video D:\MV\song.mp4 --offline-text
+python ktv_pipeline.py --video media\song.mp4 --offline-text
 
 :: 出片并上传（官方 MV 会填转载来源）
 python ktv_pipeline.py "夜に駆ける" --upload
 
 :: 只看上传命令，不真上传
-python ktv_pipeline.py --video D:\MV\song.mp4 --dry-run-upload
+python ktv_pipeline.py --video media\song.mp4 --dry-run-upload
 ```
 
 常用参数：
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
-| `--mode` | `roll` | 双轨轮流扫色；`next` 固定上行当前句、下行预览；`bilingual` 上行原词+下行译文；`alternating` 奇偶交错单轨 |
+| `--mode` | `alternating` | `KTV_UP` / `KTV_DOWN` 双行交替；`roll` 双轨交替并带倒计时；`next` 固定上行当前句、下行预览；`bilingual` 上行原词+下行译文，无译文时回退双行交替 |
 | `--font` | `SimHei` | ASS 字体名。写 `Microsoft YaHei` 时 libass/fontconfig 会换成别的字体，注音位置靠 `font_scale` 标定兜底 |
 | `--font-size` | `68` | 原文字号（1080p 画布） |
 | `--furigana` | `auto` | 日语汉字注音：`auto` 检测到 ja 就加（本地 pykakasi，不耗 API）/ `off` / `on` 强制 |
@@ -183,7 +161,7 @@ output/<安全歌名>/        （直接跑 ktv_pipeline.py 时无这层子目录
 | 现象 | 原因与处理 |
 |---|---|
 | `[错误] 未找到 ffmpeg` | 装 ffmpeg 并确保 `ffmpeg -version` 能跑；或把 ffmpeg 目录加进 PATH |
-| `[错误] 未找到 biliup` | 用的是 **biliup-rs** 的 `biliup.exe`（Rust 单文件，不是 pip 的同名包）。项目 `bin\biliup.exe` 已自带，`run.bat` 会自动设 `BILIUP_BIN`；手动跑就用 `--biliup-cookie` 前的环境变量或把 exe 放进 PATH |
+| `[错误] 未找到 biliup` | 用的是 **biliup-rs** 的 `biliup.exe`（Rust 单文件，不是 pip 的同名包）。将 `biliup.exe` 放入项目 `bin\`，或用 `BILIUP_BIN` 指定备用位置 |
 | `[错误] 缺少 DEEPSEEK_API_KEY` | 三种给法任选：`setx DEEPSEEK_API_KEY sk-...`（重开窗口）、项目根 `.env`、项目根 `key.txt`；不想调用模型就加 `--offline-text` |
 | 模型返回格式不对 / 漏行太多 | 报错里会写清楚哪一行、哪个行号；直接重跑即可。漏 **少量**行会自动回退 ASR 原文并给警告，不会中断 |
 | 字幕不出现在画面上 | 路径里带英文单引号 `'` 时 ffmpeg 无法表达，程序会自动切到「相对路径」方案重试；仍有问题就把工程目录挪到不含 `'` 的路径 |
@@ -205,7 +183,7 @@ Claude Desktop / 其他支持 MCP 的客户端配置片段：
 {
   "mcpServers": {
     "ktv-pipeline": {
-      "command": "C:/Users/<你>/AppData/Local/Programs/Python/Python312/python.exe",
+      "command": "<项目目录>/.venv/Scripts/python.exe",
       "args": ["<项目目录>/mcp_server.py"],
       "env": { "DEEPSEEK_API_KEY": "sk-xxxxxxxx" }
     }

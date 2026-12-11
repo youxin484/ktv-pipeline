@@ -1,4 +1,5 @@
 import json
+import re
 import string
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,201 @@ def entry(text, start, end):
 
 def render(entries, mode="roll"):
     return ktv.build_ass(entries, mode=mode, font="SimHei", font_size=68, lead=1.2, title="test")
+
+
+def test_all_entry_points_default_to_alternating():
+    assert ktv.build_parser().parse_args([]).mode == "alternating"
+    assert auto_ktv.build_parser().parse_args([]).mode == "alternating"
+    argv, _ = mcp_server.build_argv({"song": "Song"})
+    assert ktv.build_parser().parse_args(argv).mode == "alternating"
+
+
+def test_bilingual_without_translations_falls_back_to_alternating():
+    mode, reason = ktv.resolve_subtitle_mode("bilingual", [{"trans": ""}, {"trans": "  "}])
+    assert mode == "alternating"
+    assert "没有可用译文" in reason
+
+
+def test_missing_deepseek_key_uses_asr_lyrics_for_requested_bilingual(monkeypatch):
+    monkeypatch.setattr(ktv, "deepseek_key_available", lambda: False)
+    monkeypatch.setattr(ktv, "request_lyrics_and_meta", lambda *a, **k: pytest.fail("should not call API"))
+    rough = [{"text": "貴方は今立ち上がる"}]
+    meta, fixed, reason = ktv.request_lyrics_or_fallback(
+        "歌", rough, True, ktv.ApiBudget(2), None, ""
+    )
+    assert fixed == [{"text": rough[0]["text"], "trans": ""}]
+    assert meta["title"].startswith("歌")
+    assert "DEEPSEEK_API_KEY" in reason
+    assert ktv.resolve_subtitle_mode("bilingual", fixed)[0] == "alternating"
+
+
+def test_japanese_ruby_splits_known_pykakasi_boundary_error():
+    text = "貴方は今立ち上がる"
+    tokens = ktv.ruby_tokens(text)
+    expected = [
+        ("今", "いま"), ("立", "た"),
+    ]
+    assert [(orig, reading) for _, orig, reading, _ in tokens if orig in ("今", "立")] == expected
+    assert [(orig, reading) for orig, reading in ktv.ja_tokens(text) if orig in ("今", "立")] == expected
+
+
+def test_bilingual_ruby_events_are_word_positioned_by_main_text_width(monkeypatch):
+    class Font:
+        def __init__(self, size):
+            self.size = size
+
+        def getlength(self, value):
+            return sum(self.size if ord(ch) > 0x3000 else self.size * 0.55 for ch in value)
+
+        def getbbox(self, value, anchor=None):
+            return (0, -self.size, int(self.getlength(value)), 0)
+
+    monkeypatch.setattr(ktv, "_pil_font", lambda _font, size: Font(size))
+    text = "貴方は今立ち上がる"
+    tokens = ktv.ruby_tokens(text)
+    cue = entry(text, 5.0, 7.0)
+    cue["trans"] = "你现在站起来"
+    cue["ruby_tokens"] = tokens
+    ass = render([cue], mode="bilingual")
+    ruby_lines = [line for line in ass.splitlines() if ",KTV_RUBY," in line]
+    assert len(ruby_lines) == len(tokens)
+
+    observed = []
+    for line in ruby_lines:
+        match = re.search(r"\\pos\((\d+),(\d+)\)\}", line)
+        assert match, line
+        observed.append((int(match.group(1)), int(match.group(2))))
+    font = Font(68)
+    prefix = [ktv._text_width(font, text[:i]) for i in range(len(text) + 1)]
+    line_width = prefix[-1] + len(text) - 1
+    left = (ktv.PLAY_RES_X - line_width) / 2
+    expected = []
+    for idx, _orig, _kana, klen in tokens:
+        token_width = prefix[idx + klen] - prefix[idx] + klen - 1
+        expected.append(round(left + prefix[idx] + idx + token_width / 2))
+    assert [x for x, _ in observed] == expected
+    word_centers = {orig: x for (x, _), (_, orig, _, _) in zip(observed, tokens)}
+    assert word_centers["貴方"] == expected[0]
+    assert word_centers["今"] == expected[1]
+    assert word_centers["立"] == expected[2]
+    assert len({x for x, _ in observed[:3]}) == 3
+    assert all(y == observed[0][1] for _, y in observed)
+
+
+def test_alternating_layout_keeps_two_centered_tracks_and_ruby():
+    first = entry("貴方", 1.0, 2.0)
+    first["ruby_tokens"] = ktv.ruby_tokens(first["text"])
+    second = entry("今立ち上がる", 2.1, 3.0)
+    second["ruby_tokens"] = ktv.ruby_tokens(second["text"])
+    ass = render([first, second], mode="alternating")
+    assert ",KTV_UP," in ass and ",KTV_DOWN," in ass
+    assert r"{\an2\pos(960,780)}" in ass
+    assert r"{\an2\pos(960,940)}" in ass
+    assert ",KTV_RUBY," in ass
+
+
+def test_long_adjacent_ruby_is_scaled_to_avoid_overlap(monkeypatch):
+    class Font:
+        def __init__(self, size):
+            self.size = size
+
+        def getlength(self, value):
+            return len(value) * self.size
+
+        def getbbox(self, value, anchor=None):
+            return (0, -self.size, self.getlength(value), 0)
+
+    monkeypatch.setattr(ktv, "_pil_font", lambda _font, size: Font(size))
+    cue = entry("慌然", 1.0, 2.0)
+    cue["trans"] = "慌張"
+    cue["ruby_tokens"] = [(0, "慌", "あわてふため", 1), (1, "然", "ぜん", 1)]
+    ass = render([cue], mode="bilingual")
+    ruby_lines = [line for line in ass.splitlines() if ",KTV_RUBY," in line]
+    scales = []
+    for line in ruby_lines:
+        match = re.search(r"\\fscx(\d+)", line)
+        if match:
+            scales.append(int(match.group(1)))
+    assert len(ruby_lines) == 2
+    assert scales and min(scales) < 100
+
+
+def test_ass_canvas_uses_source_aspect_ratio():
+    assert ktv.ass_canvas_for_video(1080, 1080) == (1080, 1080)
+    assert ktv.ass_canvas_for_video(1440, 1080) == (1440, 1080)
+    assert ktv.ass_canvas_for_video(1920, 1080) == (1920, 1080)
+    assert ktv.ass_canvas_for_video(1080, 1920) == (608, 1080)
+
+
+def test_video_resolution_is_read_from_first_ffprobe_video_stream(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        ktv, "run_cmd", lambda *a, **k: SimpleNamespace(stdout='{"streams":[{"width":1080,"height":1080}]}')
+    )
+    assert ktv.probe_video_resolution("ffprobe", tmp_path / "square.mp4") == (1080, 1080)
+
+
+def test_square_canvas_ruby_coordinates_match_each_kanji(monkeypatch):
+    class Font:
+        def __init__(self, size):
+            self.size = size
+
+        def getlength(self, value):
+            return len(value) * self.size
+
+        def getbbox(self, value, anchor=None):
+            return (0, -self.size, self.getlength(value), 0)
+
+    monkeypatch.setattr(ktv, "_pil_font", lambda _font, size: Font(size))
+    text = "木漏れ日は足を舐む"
+    tokens = ktv.ruby_tokens(text)
+    assert [(orig, kana) for _, orig, kana, _ in tokens] == [
+        ("木", "き"), ("漏れ", "も"), ("日", "にち"), ("足", "あし"), ("舐", "な"),
+    ]
+    cue = entry(text, 2.0, 4.0)
+    cue["trans"] = "歌词翻译"
+    cue["ruby_tokens"] = tokens
+    ass = ktv.build_ass(
+        [cue], mode="bilingual", font="SimHei", font_size=68, lead=1.2, title="square",
+        play_res_x=1080, play_res_y=1080,
+    )
+    ktv.validate_ass_invariants([cue], ass)
+    assert "PlayResX: 1080" in ass and "PlayResY: 1080" in ass
+    assert "LayoutResX: 1080" in ass and "LayoutResY: 1080" in ass
+    main_line = next(line for line in ass.splitlines() if ",KTV_MAIN," in line)
+    assert r"\pos(540,930)" in main_line
+
+    ruby_lines = [line for line in ass.splitlines() if ",KTV_RUBY," in line]
+    actual = [int(re.search(r"\\pos\((\d+),", line).group(1)) for line in ruby_lines]
+    font = Font(68)
+    expected = [x for _, _, x in ktv.ruby_phrase_centers(text, tokens, font, play_res_x=1080)]
+    assert actual == expected
+    assert expected == [264, 333, 471, 609, 747]
+
+
+def test_narrow_canvas_scales_long_main_and_ruby_together(monkeypatch):
+    class Font:
+        def __init__(self, size):
+            self.size = size
+
+        def getlength(self, value):
+            return len(value) * self.size
+
+        def getbbox(self, value, anchor=None):
+            return (0, -self.size, self.getlength(value), 0)
+
+    monkeypatch.setattr(ktv, "_pil_font", lambda _font, size: Font(size))
+    text = "木" * 20
+    cue = entry(text, 1.0, 2.0)
+    cue["ruby_tokens"] = [(i, "木", "き", 1) for i in range(len(text))]
+    ass = ktv.build_ass(
+        [cue], mode="alternating", font="SimHei", font_size=68, lead=1.2, title="narrow",
+        play_res_x=1080, play_res_y=1080,
+    )
+    main_line = next(line for line in ass.splitlines() if ",KTV_UP," in line)
+    assert r"\pos(540,780)" in main_line
+    assert r"\fscx70\fscy70" in main_line
+    ruby_line = next(line for line in ass.splitlines() if ",KTV_RUBY," in line)
+    assert r"\fscx70\fscy70" in ruby_line
 
 
 @pytest.mark.parametrize(("lang", "text", "expected"), [
@@ -239,6 +435,40 @@ def test_ass_rejects_internal_pause_but_allows_countdown_wait():
     ktv.validate_ass_invariants([cue], ktv._dialogue(2, 0.0, 7.0, "KTV_UP", r"{\k200}" + rendered))
 
 
+@pytest.mark.parametrize("ctc", [True, False])
+def test_punctuation_does_not_inherit_or_donate_sweep_duration(ctc):
+    symbols = "？?!！。、，,…~～・（）()「」『』"
+    text = "あ" + symbols + "い？"
+    chars = [(1.0, 1.2)] + [(1.2, 1.4)] * len(symbols) + [(1.4, 1.5), (1.5, 4.08)]
+    ass = ktv.karaoke_text(text, chars, 1.0, 4.08, ctc=ctc)
+    assert all(r"{\k0}" + ch in ass for ch in symbols)
+    assert ass.endswith(r"{\kf10}い{\k0}？") if ctc else ass.endswith(r"{\kf30}い{\k0}？")
+    assert sum(map(int, re.findall(r"\\kf(\d+)", ass))) == 50
+
+    cue = {"text": text, "start": 1.0, "end": 4.08, "chars": chars}
+    ktv.repair_sweep_edges([cue])
+    assert cue["end"] == pytest.approx(1.5)
+    assert all(cue["chars"][i] is None for i, ch in enumerate(text) if ktv.ass_unvoiced(ch))
+
+
+def test_false_first_glyph_uses_second_voiced_onset():
+    cue = {"text": "「あ？い」", "start": 1.0, "end": 3.8,
+           "chars": [None, (1.0, 1.05), (1.05, 3.5), (3.5, 3.8), None]}
+    ktv.repair_sweep_edges([cue])
+    assert cue["start"] == pytest.approx(3.2)
+    assert cue["chars"][1] == pytest.approx((3.2, 3.5))
+    assert cue["chars"][3] == (3.5, 3.8)
+    assert cue["chars"][2] is None
+
+
+@pytest.mark.parametrize("timing", [ktv.weighted_char_times, ktv.uniform_char_times])
+def test_distributed_sweep_gives_punctuation_no_share(timing):
+    text = "（あ，い？）"
+    spans = timing(text, 1.0, 2.0)
+    assert all(a == b for ch, (a, b) in zip(text, spans) if ktv.ass_unvoiced(ch))
+    assert sum(b - a for a, b in spans) == pytest.approx(1.0)
+
+
 @pytest.mark.parametrize("mode", ["roll", "next", "alternating", "bilingual"])
 def test_ass_modes_keep_preview_and_punctuation_tagged(mode):
     entries = [entry("「Hello, world!」", 14, 17.94), entry("今日何食べた？", 18.06, 19),
@@ -356,6 +586,68 @@ def test_legacy_lrc_cache_is_rescored_and_manual_lyrics_are_kept(tmp_path):
     assert ktv.cached_lyrics(path, song)[0] == ["我好想再淋一遍"]
 
 
+def test_lrc_search_cleans_full_query_then_prefers_closest_title_match(monkeypatch, tmp_path):
+    queries = []
+    lines = ["君の声が聞こえる", "言葉を届けたい"]
+    def find(query):
+        queries.append(query)
+        if query != "テレパシ":
+            return []
+        return [
+            {"id": i, "trackName": title, "artistName": "DECO*27", "duration": duration,
+             "rows": [(0, line) for line in lines]}
+            for i, title, duration in [(1, "テレパシ", 188), (2, "テレパシ", 145), (3, "違う歌", 144)]
+        ]
+    monkeypatch.setattr(ktv, "_lrc_candidates", find)
+    output, meta = ktv.pick_lrc_text("DECO＊27 テレパシ（MV版） feat. 初音ミク", 144, "".join(lines),
+                                    tmp_path / "lyrics_source.json", language="ja",
+                                    video_title="DECO＊27 - テレパシ (MV版) feat. 初音ミク")
+    assert queries == ["テレパシ DECO27", "テレパシ"]
+    assert output == lines and meta["source"] == "2/テレパシ"
+
+
+def test_default_aligner_with_baseline_override(tmp_path, monkeypatch):
+    weight = tmp_path / "models" / "song-mms-v2.pt"
+    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", weight)
+    assert ktv.resolve_aligner_checkpoint() is None
+    weight.parent.mkdir()
+    weight.touch()
+    assert ktv.resolve_aligner_checkpoint() == weight
+    assert ktv.resolve_aligner_checkpoint(Path("baseline")) is None
+    assert ktv.resolve_aligner_checkpoint(tmp_path / "missing.pt") is None
+    argv, _ = mcp_server.build_argv({"song": "song", "aligner_ckpt": "baseline", "lyrics": "my lyrics.txt"})
+    args = ktv.build_parser().parse_args(argv)
+    assert ktv.resolve_aligner_checkpoint(args.aligner_ckpt) is None
+    assert args.lyrics == Path("my lyrics.txt")
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_lyrics_fallback_is_in_summary_and_manual_file_overrides_search(tmp_path, monkeypatch, manual):
+    video = tmp_path / "test.mp4"
+    video.touch()
+    args = ["song", "--video", str(video), "--outdir", str(tmp_path), "--language", "fr", "--ass-only", "--offline-text"]
+    if manual:
+        lyrics = tmp_path / "correct.lrc"
+        lyrics.write_text("[ar:Author]\n[00:01.000]Texte exact\n", encoding="utf-8-sig")
+        args.extend(["--lyrics", str(lyrics)])
+    monkeypatch.setattr(ktv, "require_tool", lambda *a: "")
+    monkeypatch.setattr(ktv, "probe_duration", lambda *a: 10)
+    monkeypatch.setattr(ktv, "probe_video_resolution", lambda *a: (1920, 1080))
+    monkeypatch.setattr(ktv, "extract_wav", lambda *a: None)
+    monkeypatch.setattr(ktv, "load_asr", lambda *a: object())
+    monkeypatch.setattr(ktv, "transcribe_audio", lambda *a: SimpleNamespace(segments=[]))
+    monkeypatch.setattr(ktv, "merge_segments_into_lines", lambda _: [{"text": "Texte entendu"}])
+    monkeypatch.setattr(ktv, "pick_lrc_text",
+                        lambda *a, **kw: pytest.fail("manual lyrics must bypass LRCLIB") if manual else (None, None))
+    def align(model, audio, fixed, lang):
+        assert fixed[0]["text"] == ("Texte exact" if manual else "Texte entendu")
+        return [entry(fixed[0]["text"], 2, 3)]
+    monkeypatch.setattr(ktv, "entries_from_align", align)
+    summary = ktv.pipeline(ktv.build_parser().parse_args(args))
+    assert summary["lyrics_source"] == ("manual" if manual else "asr")
+    assert summary["warnings"] == ([] if manual else [ktv.ASR_LYRICS_WARNING])
+
+
 def test_vocal_cache_is_bound_to_song_and_audio(tmp_path):
     wav = tmp_path / "audio.wav"
     wav.write_bytes(b"audio A")
@@ -446,6 +738,7 @@ def test_pipeline_falls_back_without_losing_cached_lyrics(monkeypatch, tmp_path,
     )
     monkeypatch.setattr(ktv, "require_tool", lambda *a: "")
     monkeypatch.setattr(ktv, "probe_duration", lambda *a: 10)
+    monkeypatch.setattr(ktv, "probe_video_resolution", lambda *a: (1920, 1080))
     monkeypatch.setattr(ktv, "extract_wav", lambda *a: None)
     monkeypatch.setattr(ktv, "separate_vocals", lambda *a, **kw: work / "vocals.wav")
     monkeypatch.setattr(ktv, "read_wav_mono", lambda _: (np.zeros(16000, dtype=np.float32), 16000))
@@ -545,6 +838,7 @@ def test_dry_run_upload_runs_without_upload_flag(monkeypatch, tmp_path):
     ])
     monkeypatch.setattr(ktv, "require_tool", lambda *a: "")
     monkeypatch.setattr(ktv, "probe_duration", lambda *a: 10)
+    monkeypatch.setattr(ktv, "probe_video_resolution", lambda *a: (1920, 1080))
     monkeypatch.setattr(ktv, "extract_wav", lambda *a: None)
     monkeypatch.setattr(ktv, "load_asr", lambda *a: object())
     monkeypatch.setattr(ktv, "entries_from_align", lambda *a: [entry("Bonjour", 2, 3)])
@@ -643,3 +937,64 @@ def test_transcribe_audio_oom_fallback_releases_cuda_and_uses_compat(monkeypatch
     monkeypatch.setattr(ktv, "load_asr", lambda name, dev: DummyCPUModel())
     assert ktv.transcribe_audio(DummyGPUModel(), Path("a.wav"), None) == "ok"
     assert events == ["cpu", "release", ("fallback", "a.wav")]
+
+
+def test_vocal_trim_stops_fallback_before_long_silence(tmp_path):
+    import wave
+
+    rate = 8000
+    samples = np.zeros(rate * 6, dtype=np.int16)
+    samples[rate:rate * 2] = 10000
+    samples[rate * 4:rate * 5] = 10000
+    path = tmp_path / "vocals.wav"
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(samples.tobytes())
+    cue = {"text": "あいうえお", "start": 1.0, "end": 5.0,
+           "chars": ktv.weighted_char_times("あいうえお", 1.0, 5.0),
+           "_timing_fallback": True}
+
+    result = ktv.trim_to_vocal_activity([cue], path)
+
+    assert result[0]["start"] == pytest.approx(1.0)
+    assert result[0]["end"] == pytest.approx(2.06, abs=0.03)
+    assert result[0]["chars"][-1][1] == pytest.approx(result[0]["end"])
+    assert max(end - start for start, end in result[0]["chars"] if start is not None) < 0.9
+
+
+def test_ctc_microspikes_borrow_time_from_later_glyphs_without_moving_end():
+    cue = {"text": "遥か遠", "start": 1.0, "end": 2.0,
+           "chars": [(1.0, 1.02), (1.02, 1.04), (1.04, 2.0)],
+           "_ctc_timed": True}
+
+    ktv.smooth_short_char_spans([cue])
+
+    durations = [end - start for start, end in cue["chars"]]
+    assert durations[0] == pytest.approx(0.06)
+    assert durations[1] == pytest.approx(0.06)
+    assert cue["chars"][0][0] == 1.0
+    assert cue["chars"][-1][1] == pytest.approx(2.0)
+
+
+def test_vocal_onset_uses_supported_raw_ctc_first_glyph(tmp_path):
+    import wave
+
+    rate = 8000
+    samples = np.zeros(rate * 4, dtype=np.int16)
+    samples[rate:round(rate * 1.8)] = 10000
+    path = tmp_path / "vocals.wav"
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(samples.tobytes())
+    cue = {"text": "遥か", "start": 1.30, "end": 1.70,
+           "chars": [(1.30, 1.40), (1.45, 1.70)],
+           "_ctc_timed": True, "_ctc_raw_chars": [(1.0, 1.40), (1.45, 1.70)]}
+
+    result = ktv.trim_to_vocal_activity([cue], path)
+
+    assert result[0]["start"] == pytest.approx(1.0)
+    assert result[0]["chars"][0] == pytest.approx((1.0, 1.40))

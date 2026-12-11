@@ -5,21 +5,16 @@ cd /d "%~dp0"
 
 title KTV 逐字扫色字幕流水线
 
-rem ---------- 上传器：优先用项目自带的 bin\biliup.exe（biliup-rs） ----------
-if exist "%~dp0bin\biliup.exe" set "BILIUP_BIN=%~dp0bin\biliup.exe"
-
 rem ---------- 找 Python：虚拟环境 > 常见安装目录 > PATH ----------
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=%CD%\.venv\Scripts\python.exe"
 if defined PY goto :check_py
 for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do if not defined PY if exist "%%~fD\python.exe" set "PY=%%~fD\python.exe"
 for /d %%D in ("%ProgramFiles%\Python3*") do if not defined PY if exist "%%~fD\python.exe" set "PY=%%~fD\python.exe"
-for /d %%D in ("C:\Python3*") do if not defined PY if exist "%%~fD\python.exe" set "PY=%%~fD\python.exe"
 if not defined PY where python >nul 2>nul && set "PY=python"
 if not defined PY (
     echo [错误] 没找到 python.exe。
-    echo        请安装 Python 3.10+（python.org 安装包，勾选 Add python.exe to PATH），
-    echo        装好后执行：python -m pip install -r requirements.txt
+    echo        请安装 Python 3.12 或 3.13 x64，然后运行 setup_windows.ps1。
     goto :end
 )
 
@@ -67,6 +62,6 @@ echo.
 echo.
 echo ============================================================
 echo 产物位置：output\   成品 mp4 / 封面 jpg / work\ktv.ass / work\meta.json
-echo 上传前请确认已执行过：biliup login
+echo 上传前请确认已执行过：bin\biliup.exe -u cookies.json login
 echo ============================================================
 pause

@@ -1,11 +1,17 @@
 # 凭据 / 登录态
 cookies.json
+cookie.json
+youtube_cookies.txt
+www.youtube.com_cookies.txt
 key.txt
 .env
+.env.*
+!.env.example
 *.key
 
 # 缓存与中间产物
 .ktv_cache/
+.venv/
 .pytest_cache/
 .tmpcheck/
 stress/
@@ -15,6 +21,12 @@ __pycache__/
 
 # 生成物（成片、封面、字幕工程）
 output/
+training/data/
+training/data_v2/
+training/raw_datasets/
+training/runs/
+training/eval_report*.md
+models/*.pt
 *.ass
 *.mp4
 *.wav
@@ -32,4 +44,5 @@ bin/*.exe
 
 # 临时脚本
 *.bak
+*.bak-*
 *.log
