@@ -181,12 +181,33 @@ def test_cue_repair_expands_past_displaced_neighbors():
     assert [e["text"] for e in entries] == list(map(str, range(6)))
 
 
-def test_default_checkpoint_prefers_installed_v3(tmp_path, monkeypatch):
+def test_asr_japanese_readings_ignore_unmatched_tokens_without_losing_offsets():
+    # pykakasi can repeat its preceding token when it drops an ASR symbol.
+    def convert(text):
+        assert text == "君🎵と君だ"
+        return [{"orig": word, "hira": hira} for word, hira in (
+            ("君", "きみ"), ("君", "きみ"), ("と", "と"), ("君", "きみ"),
+            ("�", ""), ("だ", "だ"),
+        )]
+
+    readings = ctc.mapped_readings("君🎵と君だ", convert)
+    assert [(r.start, r.end, r.morae) for r in readings] == [
+        (0, 1, ["き", "み"]), (2, 3, ["と"]), (3, 4, ["き", "み"]), (4, 5, ["だ"]),
+    ]
+
+
+def test_default_checkpoint_prefers_installed_v35(tmp_path, monkeypatch):
     v2 = tmp_path / "song-mms-v2.pt"
     v3 = tmp_path / "song-mms-v3.pt"
+    v35 = tmp_path / "song-mms-v3.5.pt"
+    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", v35)
+    assert ktv.resolve_aligner_checkpoint() is None
     v2.touch()
+    assert ktv.resolve_aligner_checkpoint() == v2
     v3.touch()
-    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", v2)
     assert ktv.resolve_aligner_checkpoint() == v3
+    v35.touch()
+    assert ktv.resolve_aligner_checkpoint() == v35
+    assert ktv.resolve_aligner_checkpoint(v3) == v3
     assert ktv.resolve_aligner_checkpoint(v2) == v2
     assert ktv.resolve_aligner_checkpoint("baseline") is None

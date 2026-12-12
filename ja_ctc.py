@@ -105,7 +105,16 @@ def mapped_readings(text, convert):
     cursor = 0
     for token in convert(normalized):
         surface = token["orig"]
-        start = normalized.index(surface, cursor)
+        if not surface:
+            continue
+        start = normalized.find(surface, cursor)
+        if start < 0:
+            continue
+        # pykakasi can echo the previous token at an unsupported ASR glyph.
+        # Don't let that echo steal a later occurrence across sung text.
+        if (start > cursor and normalized.endswith(surface, 0, cursor)
+                and any(ch.isalnum() for ch in normalized[cursor:start])):
+            continue
         cursor = start + len(surface)
         reading = contextual_japanese_reading(surface, hiragana(token["hira"]),
                                                normalized[:start], normalized[cursor:])
@@ -125,7 +134,8 @@ def mapped_readings(text, convert):
                 offset = start
                 for unit in units:
                     hira = hiragana(unit)
-                    if (hira in SMALL_KANA and readings and readings[-1].end == offset
+                    if (hira in SMALL_KANA and readings and readings[-1].morae
+                            and readings[-1].end == offset
                             and re.fullmatch(r"[\u3041-\u3096]+", readings[-1].morae[-1])):
                         readings[-1].morae[-1] += hira
                         readings[-1].end += len(unit)
@@ -572,7 +582,7 @@ def load_aligner_model(torch, bundle, checkpoint=None, log=print, *, enable_boun
         raise AlignerCheckpointError(f"MMS_FA checkpoint {path}: {exc}") from exc
     log(f"MMS_FA 使用微调权重：{path}")
     if version == "v3_dual_head":
-        log("MMS_FA v3 已启用帧级发声与词边界精修")
+        log("MMS_FA 双头模型已启用帧级发声与词边界精修")
     return model
 
 

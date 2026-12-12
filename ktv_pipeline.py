@@ -3657,21 +3657,23 @@ def resolve_subtitle_mode(requested: str, entries):
     return requested, "按请求模式运行"
 
 
-DEFAULT_ALIGNER_CKPT = PROJECT_ROOT / "models" / "song-mms-v2.pt"
+DEFAULT_ALIGNER_CKPT = PROJECT_ROOT / "models" / "song-mms-v3.5.pt"
 
 
 def resolve_aligner_checkpoint(requested=None):
     if requested is not None and str(requested).casefold() == "baseline":
         return None
-    if requested:
-        path = Path(requested).expanduser()
-    else:
-        preferred = DEFAULT_ALIGNER_CKPT.with_name("song-mms-v3.pt")
-        path = preferred if preferred.is_file() else DEFAULT_ALIGNER_CKPT
+    if not requested:
+        for candidate in (DEFAULT_ALIGNER_CKPT,
+                          DEFAULT_ALIGNER_CKPT.with_name("song-mms-v3.pt"),
+                          DEFAULT_ALIGNER_CKPT.with_name("song-mms-v2.pt")):
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+    path = Path(requested).expanduser()
     if path.is_file():
         return path.resolve()
-    if requested:
-        log(f"找不到 MMS_FA 微调权重 {path}，使用原版 MMS_FA", "警告")
+    log(f"找不到 MMS_FA 微调权重 {path}，使用原版 MMS_FA", "警告")
     return None
 
 
@@ -4278,8 +4280,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false",
                    help="跳过 ASR 前的 Demucs 人声分离")
     p.add_argument("--asr-model", default="medium", help="Whisper 模型：tiny/base/small/medium/large-v3")
-    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认优先 v3、其次 v2；baseline 使用原版）")
-    p.add_argument("--echo-gate-db", type=echo_gate_db_arg, help="v3 尾音 RMS 相对门限（默认 -12 dB）")
+    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v3.5、v3、v2；baseline 使用原版）")
+    p.add_argument("--echo-gate-db", type=echo_gate_db_arg, help="双头模型尾音 RMS 相对门限（默认 -12 dB）")
     p.add_argument("--asr-device", choices=["auto", "cpu"], default="auto", help="auto=有 CUDA 用 GPU")
     p.add_argument("--language", default="", help="歌词语言（如 ja/zh/en），留空自动检测")
     p.add_argument("--max-height", type=nonnegative_int, default=1080,

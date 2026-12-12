@@ -349,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-duration", type=float, default=600.0)
     p.add_argument("--mode", default="alternating")
     p.add_argument("--asr-model", default="medium")
-    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认优先 v3、其次 v2；baseline 使用原版）")
+    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v3.5、v3、v2；baseline 使用原版）")
     p.add_argument("--language", default="", help="歌词语言，如 ja / zh / en；默认自动识别")
     p.add_argument("--separate-vocals", action="store_true", default=True)
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false")

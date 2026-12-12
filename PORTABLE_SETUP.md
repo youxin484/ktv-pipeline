@@ -12,11 +12,16 @@
 
 | 路径 | 内容 |
 |---|---|
-| `models\song-mms-v3.pt` | 生产默认对齐权重 |
-| `models\song-mms-v2.pt` | 可选的 v2 对比权重 |
+| `models\song-mms-v3.5.pt` | 生产默认对齐权重，来自 `training\runs\song-mms-v35\last.pt` |
+| `models\song-mms-v3.pt` | 第一备选，建议保留 |
+| `models\song-mms-v2.pt` | 第二备选，可选 |
 | `bin\ffmpeg.exe`、`bin\ffprobe.exe` | 同一完整版构建，FFmpeg 需带 `libx264` 和 `ass` |
 | `bin\biliup.exe` | biliup-rs 上传工具 |
 | `bin\deno.exe` | YouTube 解签运行时。也可用 Node.js 22+ |
+
+安装自检和推理按 v3.5 → v3 → v2 查找权重。自检会提示实际选中的文件，三者均缺失或选中的文件为空时自检失败。推理在三个文件都缺失时使用原版 MMS_FA。可用 `--aligner-ckpt models\song-mms-v3.pt` 固定使用 v3。
+
+[发布评测](training/README.md)中，v3 → v3.5 的三语等权 MAE 在干净集为 106.63 → 105.36 ms，混响与低信噪比压力集约为 124.30 → 121.49 ms。日语句尾在压力集上退步，建议迁移后用同一首歌对比两版权重。
 
 原机打包的 Deno 为 2.9.9 x64。通过 `bin\` 启动时，工具解析优先使用项目内版本，其次是配置中显式指定的路径，最后使用系统 PATH。参见 [Deno Release](https://github.com/denoland/deno/releases/tag/v2.9.9) 和 [yt-dlp EJS 指南](https://github.com/yt-dlp/yt-dlp/wiki/EJS)。
 

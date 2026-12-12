@@ -108,11 +108,15 @@ else:
     if torch.ones(1, device="cuda").item() != 1:
         errors.append("CUDA tensor self-test failed.")
 
-model = ktv.PROJECT_ROOT / "models" / "song-mms-v3.pt"
-if not model.is_file() or model.stat().st_size == 0:
-    errors.append("Missing models/song-mms-v3.pt.")
+model = ktv.resolve_aligner_checkpoint()
+if model is None:
+    errors.append("Missing models/song-mms-v3.5.pt and both fallbacks (v3, v2).")
+elif model.stat().st_size == 0:
+    errors.append(f"Empty checkpoint: {model.name}.")
 else:
-    print(f"v3 checkpoint: {model.name} ({model.stat().st_size:,} bytes)")
+    if model != ktv.DEFAULT_ALIGNER_CKPT.resolve():
+        print(f"WARNING: {ktv.DEFAULT_ALIGNER_CKPT.name} missing, using fallback.")
+    print(f"Aligner checkpoint: {model.name} ({model.stat().st_size:,} bytes)")
 
 def inspect(tool, *args):
     result = subprocess.run([tool, *args], cwd=ktv.PROJECT_ROOT, check=True,

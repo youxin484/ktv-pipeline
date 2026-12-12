@@ -4,7 +4,9 @@
 
 ## 模型卡
 
-`models/song-mms-v3.pt` 对应本地第三版训练的 `best.pt`，检查点标识为 `v3_dual_head`。任务是给定歌词的中、日、英三语歌唱强制对齐。输入为 **16 kHz 单声道波形**，共享 MMS_FA 编码器的帧步长约 **20 ms**。沿用 v2 的 28 类 CTC 输出（无 star、blank ID 0），中文、日语、英语歌词分别经拼音、假名读音或英文字符映射到 MMS_FA 拉丁标签。
+生产默认权重 `models/song-mms-v3.5.pt` 来自 `training/runs/song-mms-v35/last.pt`。v3.5 从 v3 继续训练，保留 `v3_dual_head` 结构。原 v3 的 `best.pt` 保留为 `models/song-mms-v3.pt`。推理依次尝试 v3.5、v3、v2，均缺失时使用原版 MMS_FA。
+
+任务是给定歌词的中、日、英三语歌唱强制对齐。输入为 **16 kHz 单声道波形**，共享 MMS_FA 编码器的帧步长约 **20 ms**。沿用 v2 的 28 类 CTC 输出（无 star、blank ID 0），中文、日语、英语歌词分别经拼音、假名读音或英文字符映射到 MMS_FA 拉丁标签。
 
 双头共用同一套编码特征。CTC 头为给定歌词定位字符序列，额外的一层 `Linear(1024, 3)` 在同一帧上输出三个 logit。
 
@@ -14,9 +16,30 @@
 | `word_onset` | 词首附近的高斯软标签，σ 为 1 帧 | 在 CTC 起点附近寻找可靠起唱位置 |
 | `word_offset` | 词尾附近的高斯软标签，σ 为 1 帧 | 收束结束位置，减少拖进静音的尾段 |
 
-训练由 v2 热启动，联合优化 CTC 和三个 BCE 分量。发声、词首、词尾损失权重分别为 `0.5 / 1 / 1`，BCE 的正样本权重为 `2 / 8 / 8`。填充帧和缺少完整词边界的样本跳过边界损失。解码保留 CTC 得到的歌词顺序，再用边界概率和干声能量细化词边界。这使最后一个 CTC 标签结束后仍能覆盖稳定的发声，并抑制向弱混响或静音延伸。
+v3 由 v2 热启动，联合优化 CTC 和三个 BCE 分量。发声、词首、词尾损失权重分别为 `0.5 / 1 / 1`，BCE 的正样本权重为 `2 / 8 / 8`。填充帧和缺少完整词边界的样本跳过边界损失。解码保留 CTC 得到的歌词顺序，再用边界概率和干声能量细化词边界。这使最后一个 CTC 标签结束后仍能覆盖稳定的发声，并抑制向弱混响或静音延伸。
 
-## 训练语料与切分
+## v3 → v3.5 发布评测
+
+数据来自 `training/runs/song-mms-v35/eval_report_last.md`。对照为 `models/song-mms-v3.pt`，候选为本次发布的 `last.pt`。下面的 v3 数值取同一次复测，历史 v2 → v3 报告单独列在后文。
+
+在 GTSinger 和 NUS-48E 的 **3,568 条**独立片段上，三语、四类边界等权 MAE 从 **106.63 降至 105.36 ms**。对同批片段加入混响和 3–8 dB 干扰后，按报告中 12 项 MAE 复算的等权均值约为 **124.30 → 121.49 ms**。压力评测固定随机种子 42，两版权重使用相同退化，直达声的时间原点保持不变。
+
+下表按已配对边界汇总，单位为 ms，左侧为 v3，右侧为 v3.5。总体行按边界数量汇总，和三语等权均值的分母不同。
+
+| 条件 | 语种 | 句首 | 句尾 | 词首 | 词尾 |
+|---|---|---:|---:|---:|---:|
+| 干净 | 中文 | 17.35 → 17.50 | 26.81 → 25.81 | 30.40 → 30.27 | 39.48 → 39.71 |
+| 干净 | 日语 | 120.34 → 123.56 | 211.00 → 207.95 | 294.26 → 292.48 | 333.84 → 328.05 |
+| 干净 | 英语 | 49.48 → 47.74 | 35.53 → 32.60 | 67.84 → 66.98 | 53.18 → 51.66 |
+| 干净 | 总体 | 46.77 → 46.64 | 59.62 → 57.51 | 91.78 → 91.12 | 99.79 → 98.35 |
+| 压力 | 中文 | 27.59 → 22.64 | 67.80 → 60.06 | 45.84 → 36.92 | 59.43 → 52.64 |
+| 压力 | 日语 | 111.35 → 110.38 | 192.01 → 235.76 | 305.95 → 298.23 | 354.66 → 344.87 |
+| 压力 | 英语 | 67.03 → 54.94 | 72.46 → 63.75 | 96.46 → 90.87 | 91.00 → 86.79 |
+| 压力 | 总体 | 56.92 → 49.70 | 89.43 → 89.48 | 110.34 → 102.62 | 125.10 → 118.49 |
+
+两组评测、两版权重均配对 3,568/3,568 句和 45,083/45,118 词。压力条件下，总体词首、词尾误差分别减少 7.72 和 6.61 ms，句尾误差增加 0.05 ms。日语句尾误差增加 43.75 ms，100 ms 内命中率从 73.5% 降至 70.4%。
+
+## v3 训练语料与切分
 
 | 语种 | 语料来源 | 训练片段 / 歌曲 | 验证片段 / 歌曲 |
 |---|---|---:|---:|
@@ -31,7 +54,7 @@ GTSinger 取人工词段的边界，以首尾歌词词段的起止作为句段�
 
 实际训练冻结了 CNN、特征投影和前 18 个 Transformer 块，开启 FP16、语言均衡采样、轻量增益及加噪增强。微批次 1 条、梯度累积 4 次、AdamW 学习率 `1.5e-5`，权重衰减 `0.01`。第 5 轮触发早停。最终权重取验证 CTC 损失最低的第 2 轮，验证 CTC 损失为 **0.87095**，边界损失为 **1.16795**，拉丁标签 CER 为 **22.40%**。
 
-## v2 与 v3 独立真值评测
+## 历史评测 · v2 与 v3 独立真值评测
 
 下表来自本地 `training/runs/song-mms-v3/eval_report.md`。评估逐片段运行两版权重，v3 启用双头解码。时间相对于片段 WAV 起点。MAE、中位数和命中率以成功配对的边界为分母，覆盖列同时保留未配对项。总体行逐边界汇总所有语种样本。
 
@@ -86,11 +109,9 @@ GTSinger 取人工词段的边界，以首尾歌词词段的起止作为句段�
 | 6. 全曲体检 | 检查演唱和逐字时间的顺序、越界、相邻句重叠和超过 1.5 秒的句内等待。残余 INV-3 塌缩与潜在静音扫色卡顿记入 `meta.json` 的 `timeline_warnings`，用于定位和复验。 |
 | 7. ASS 渲染 | 为显示区间单独加最多 150 ms 的尾字留黄，同时为同轨下一事件留至少 20 ms 或在片尾截断。`PlayResY` 基准为 1080，`PlayResX = round(1080 × 视频宽 / 视频高)`。`KTV_RUBY` 按汉字词或字组分别测量宽度、定位和缩放，并随该行显示区间结束。 |
 
-## 已知边界与 v3.5 方向
+## 已知局限
 
-常规真人演唱中，句首和句尾的中位误差较低。强电音、背景采样及和声仍可能生成类似主唱的声学证据，影响发声门控和重对齐。日语验证片段少于中英文，快唱、促音和持续音的细分边界仍有提升空间。日语词首和词尾 MAE 分别为 **294.26 / 333.65 ms**，明显高于其他两语种，且均高于日语词边界约 50 ms 的误差中位数，反映出较重的误差长尾。
-
-v3.5 的计划是增加多样化的日语歌唱语料，引入假名拍级边界监督，并加入贴近实际 MV 的声学退化增强，包括混响、分离后伴奏残留和滤波。将继续按歌曲隔离验证，并单独报告日语快唱和尾音的边界结果。
+常规真人演唱中，句首和句尾的中位误差较低。强电音、背景采样及和声仍可能生成类似主唱的声学证据，影响发声门控和重对齐。日语验证片段少于中英文，快唱、促音和持续音的细分边界仍有提升空间。v3.5 干净集的日语词首和词尾 MAE 分别为 **292.48 / 328.05 ms**，明显高于其他两语种，且均高于日语词边界约 50 ms 的误差中位数，反映出较重的误差长尾。
 
 ## 运行与冒烟测试
 
@@ -131,14 +152,14 @@ NUS-48E 可用 `--from-nus48e DIR --nus-dict DIR/cmudict.dict` 导入。保留�
 ## 评估和推理
 
 ```powershell
-python training/eval_benchmark.py --ckpt models/song-mms-v3.pt --reference-ckpt models/song-mms-v2.pt --manifest training/data_v2/val.jsonl --train-manifest training/data_v2/train.jsonl --report training/runs/song-mms-v3/eval_report_recheck.md
-python training/eval_benchmark.py --ckpt models/song-mms-v3.pt --reference-ckpt models/song-mms-v2.pt --output-dir output
-python auto_ktv.py "歌名" --aligner-ckpt models/song-mms-v3.pt
+python training/eval_benchmark.py --ckpt models/song-mms-v3.5.pt --reference-ckpt models/song-mms-v3.pt --manifest training/data_v2/val.jsonl --train-manifest training/data_v35/train.jsonl --robustness-stress --stress-seed 42 --report training/runs/song-mms-v35/eval_report_recheck.md
+python training/eval_benchmark.py --ckpt models/song-mms-v3.5.pt --reference-ckpt models/song-mms-v3.pt --output-dir output
+python auto_ktv.py "歌名" --aligner-ckpt models/song-mms-v3.5.pt
 ```
 
 用带 `truth` 的清单量化句、词边界误差。缓存歌曲评估会复用 Demucs 人声，用相同的本地 ASR 锚点对比两版权重，并将报告写到 `training/eval_report.md`。首次执行缓存歌曲评估可能需要下载尚未缓存的 ASR 权重。避免用训练歌曲做最终对比。可通过 `--report` 指定报告路径。
 
-## v3.5 数据与训练脚手架
+## v3.5 数据与训练
 
 [日语边界诊断](../docs/song-mms-v35-diagnosis.md)记录了 567 条日语基准片段的复算、离群误差贡献和仅 CTC 对照。
 
@@ -164,10 +185,10 @@ PJS 导出只读取 `pjs*_song.wav`，将 HTK 音素时间合并成假名拍，�
 `--balanced-lang-sampling` 尽量等分每个 epoch 的语种配额，并限制每条样本每轮最多五次。`--augment` 只用于训练输入，包括带直达声的稀疏混响、轻度滤波或饱和、窄带/打击乐样/有色噪声、增益及次级声路微延迟。输入样本数、直达声时间原点和标签保持一致。PJS 假名拍边界以较低权重作为辅助任务，与原有双头检查点兼容。
 
 ```powershell
-.\.venv\Scripts\python.exe training/eval_benchmark.py --ckpt training/runs/song-mms-v35/best.pt `
+.\.venv\Scripts\python.exe training/eval_benchmark.py --ckpt training/runs/song-mms-v35/last.pt `
   --reference-ckpt models/song-mms-v3.pt --manifest training/data_v2/val.jsonl `
   --train-manifest training/data_v35/train.jsonl --robustness-stress --stress-seed 42 `
-  --device cuda --report training/runs/song-mms-v35/eval_report.md
+  --device cuda --report training/runs/song-mms-v35/eval_report_last.md
 ```
 
 压力项给两版权重施加相同的固定种子混响和 3–8 dB 干扰，另表显示结果。干净集维持原评分口径。
