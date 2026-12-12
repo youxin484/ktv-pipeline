@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -102,6 +103,7 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
         Path(args.cache_downloads), song, args.max_height, pick_version=OFFLINE_PICK_CACHE_VERSION,
     )
     if hit:
+        os.utime(hit, None)  # Windows 的 atime 更新不可靠，显式刷新 LRU 时间。
         kp.log("[缓存] 命中本地视频，跳过搜索与下载：%s" % hit.name)
         side = hit.with_name(hit.name + ".source.json")
         url = ""
@@ -128,11 +130,12 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
     dest.mkdir(parents=True, exist_ok=True)
     video = kp.download_mv(best, dest, args.proxy, args.cookies_from_browser,
                            getattr(args, "max_height", 1080))
+    os.utime(video, None)
     try:
         ffprobe = kp.require_tool("ffprobe", "FFPROBE_BIN", "请安装 ffprobe")
         height = kp.run_cmd([ffprobe, "-v", "error", "-select_streams", "v:0",
                              "-show_entries", "stream=height", "-of", "csv=p=0", str(video)],
-                            echo=False).stdout.strip()
+                            echo=False, timeout=30).stdout.strip()
         kp.write_song_cache(Path(str(video) + ".source.json"), song, {
             "url": best["url"], "title": best.get("title") or "",
             "channel": best.get("channel") or "", "id": best.get("id") or "",
@@ -184,13 +187,68 @@ def compose_meta(song: str, source_title: str, budget, cache_dir):
     return {"title": title, "tags": tags, "desc": desc}
 
 
+DOWNLOAD_LIMIT = 20 * 1024**3
+
+
+def trim_downloads(root: Path, limit=DOWNLOAD_LIMIT, active=None):
+    """仅管理 v2/下载键 下的视频与对应 sidecar，不遍历配置或登录目录。"""
+    base = (root / OFFLINE_PICK_CACHE_VERSION).resolve()
+    if not base.is_dir() or base.parent != root.resolve():
+        return
+    entries = []
+    for folder in base.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{20}-\d+", folder.name) or not folder.is_dir() or folder.resolve() != folder:
+            continue
+        for video in folder.iterdir():
+            # 超时中断的 yt-dlp 分片也占空间，按相同的 LRU 规则处理。
+            suffix = video.suffix.lower()
+            partial = suffix == ".part" and video.with_suffix("").suffix.lower() in kp.MEDIA_SUFFIX
+            if (suffix not in kp.MEDIA_SUFFIX and not partial) or video.is_symlink() or not video.is_file():
+                continue
+            info = video.stat()
+            entries.append((info.st_mtime_ns, info.st_size, video))
+    total = sum(size for _, size, _ in entries)
+    for _, size, video in sorted(entries):
+        if total <= limit:
+            break
+        if active is not None and video == active.resolve():
+            continue
+        try:
+            with kp.cache_lock(video.parent):
+                video.unlink()
+                total -= size
+                Path(str(video) + ".source.json").unlink(missing_ok=True)
+        except (OSError, kp.KtvError) as exc:
+            kp.log("缓存暂不能淘汰：%s" % exc, "警告")
+    if total > limit:
+        kp.log("使用中的下载缓存暂时超出容量限制，下次释放后重试", "警告")
+
+
 def run_song(song: str, args) -> dict:
+    if args.video:
+        return _run_song(song, args)
+    root = Path(args.cache_downloads)
+    root.mkdir(parents=True, exist_ok=True)
+    # 从查缓存到渲染完毕持有下载目录锁；即使失败，也清理本次下载的超额视频。
+    with kp.cache_lock(root):
+        try:
+            return _run_song(song, args)
+        finally:
+            try:
+                trim_downloads(root)
+            except OSError as exc:
+                kp.log("整理下载缓存失败：%s" % exc, "警告")
+
+
+def _run_song(song: str, args) -> dict:
     t0 = time.time()
     args = argparse.Namespace(**vars(args))
     args.song = song
     budget = kp.ApiBudget(limit=MAX_API_CALLS)
 
     video, source_url, _ = resolve_video(song, args, budget)
+    if not args.video:
+        trim_downloads(Path(args.cache_downloads), active=video)
 
     # 每首歌独立子目录：work/source/lyrics 缓存互不干扰（同 outdir 连跑多首不会串歌）
     outdir = Path(args.outdir).expanduser() / safe_dir_name(song, 40)
@@ -231,6 +289,7 @@ def run_song(song: str, args) -> dict:
     if getattr(args, "copyright", 0):
         argv += ["--copyright", str(args.copyright)]
     argv += ["--dtime", str(args.delay_hours)]
+    argv += ["--max-duration", str(args.max_duration)]
     argv += ["--", song]
 
     ns = kp.build_parser().parse_args(argv)
@@ -352,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="yt-dlp 最大分辨率高度（默认 1080；4K 传 2160，0=不限）")
     p.add_argument("--search-count", type=int, default=5)
     p.add_argument("--min-duration", type=float, default=60.0)
-    p.add_argument("--max-duration", type=float, default=600.0)
+    p.add_argument("--max-duration", type=kp.duration_limit, default=600.0, help="候选及实际时长上限（秒），0 不限")
     p.add_argument("--mode", default="alternating")
     p.add_argument("--asr-model", default="medium")
     p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v3.5、v3、v2；baseline 使用原版）")

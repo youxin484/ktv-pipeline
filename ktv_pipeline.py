@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import difflib
 import gc
 import hashlib
@@ -33,6 +34,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -184,6 +186,35 @@ def fail(msg: str) -> "KtvError":
     return KtvError(msg)
 
 
+@contextmanager
+def _process_tree(proc):
+    """Windows 保留作业句柄，即使根进程先退出也可终止仍占用管道的后代。"""
+    if os.name != "nt":
+        import signal
+        def stop():
+            os.killpg(proc.pid, signal.SIGKILL)
+        yield stop
+        return
+
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+    try:
+        assigned = job and kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(proc._handle)))
+
+        def stop():
+            if assigned and kernel.TerminateJobObject(job, 1):
+                return
+            if proc.poll() is None:
+                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        yield stop
+    finally:
+        if job:
+            kernel.CloseHandle(job)
+
+
 def run_cmd(cmd, cwd=None, echo=True, check=True, timeout=None, env=None):
     cmd = [str(c) for c in cmd]
     if echo:
@@ -200,6 +231,7 @@ def run_cmd(cmd, cwd=None, echo=True, check=True, timeout=None, env=None):
             errors="replace",
             env=env,
             bufsize=1,
+            start_new_session=timeout is not None and os.name != "nt",
         )
     except FileNotFoundError as exc:
         raise fail("找不到可执行文件：%s（%s）。请先安装并加入 PATH。" % (cmd[0], exc))
@@ -209,17 +241,43 @@ def run_cmd(cmd, cwd=None, echo=True, check=True, timeout=None, env=None):
     lines = []
     tail = []
     assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.rstrip("\r\n")
-        if not line:
-            continue
-        lines.append(line)
-        tail.append(line)
-        if len(tail) > 50:
-            del tail[:-50]
-        if echo:
-            print("   " + line[:600], file=sys.stderr, flush=True)
-    rc = proc.wait(timeout=timeout)
+    def read_output():
+        with proc.stdout:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                lines.append(line)
+                tail.append(line)
+                if len(tail) > 50:
+                    del tail[:-50]
+                if echo:
+                    print("   " + line[:600], file=sys.stderr, flush=True)
+
+    if timeout is None:
+        read_output()
+        rc = proc.wait()
+    else:
+        # stdout 可能一直无换行，甚至被孙进程继承。主线程只等到统一截止时间。
+        deadline = time.monotonic() + timeout
+        with _process_tree(proc) as stop:
+            reader = threading.Thread(target=read_output, daemon=True)
+            reader.start()
+            try:
+                rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                reader.join(max(0, deadline - time.monotonic()))
+                if reader.is_alive():
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    stop()
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+                reader.join(1)
+                raise fail("命令执行超时（%g 秒）：%s" % (timeout, Path(cmd[0]).name)) from None
 
     class Result:
         pass
@@ -274,11 +332,11 @@ def require_tool(name: str, env_key, hint: str) -> str:
 def probe_duration(ffprobe: str, media: Path) -> float:
     res = run_cmd(
         [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(media)],
-        echo=False,
+        echo=False, timeout=30,
         check=False,
     )
     try:
-        return float(res.stdout.strip().splitlines()[-1])
+        return float(res.stdout.strip().splitlines()[-1]) if res.rc == 0 else 0.0
     except Exception:
         return 0.0
 
@@ -554,7 +612,7 @@ def search_candidates(song: str, count: int, proxy, cookies):
         cmd += ["--proxy", proxy]
     cmd += ytdlp_cookie_args(cookies)
     cmd += ytdlp_runtime_args()
-    res = run_cmd(cmd, echo=False, check=False)
+    res = run_cmd(cmd, echo=False, check=False, timeout=60)
     entries = []
     for line in res.stdout.splitlines():
         line = line.strip()
@@ -692,14 +750,23 @@ def pick_offline_mv(song: str, cands):
     return best, best_idx + 1
 
 
+def duration_limit(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("时长必须是非负有限数，0 表示不限")
+    return seconds
+
+
 def filter_candidates(cands, min_dur: float, max_dur: float):
-    kept = [c for c in cands if isinstance(c.get("duration"), (int, float)) and min_dur <= float(c["duration"]) <= max_dur]
-    dropped = len(cands) - len(kept)
-    if dropped:
-        log("[过滤] 剔除了 %d 条时长不在 %.0f~%.0f 秒的候选（切片/合集/短版/超长直播）" % (dropped, min_dur, max_dur))
+    kept = [c for c in cands if isinstance(c.get("duration"), (int, float))
+            and math.isfinite(c["duration"]) and min_dur <= c["duration"]
+            and (max_dur == 0 or c["duration"] <= max_dur)]
     if not kept:
-        log("[警告] 全部候选都被时长过滤掉了，放宽条件后用原始候选继续（请人工核对是否官方 MV）", "警告")
-        return list(cands)
+        if max_dur:
+            raise fail("未找到 %g 分钟以内的合适版本" % (max_dur / 60))
+        raise fail("未找到符合最低时长要求的合适版本")
+    if len(kept) < len(cands):
+        log("[过滤] 剔除了 %d 条时长不符合要求的候选" % (len(cands) - len(kept)))
     return kept
 
 
@@ -743,6 +810,8 @@ def download_mv(cand, dest_dir: Path, proxy, cookies, max_height: int = 1080) ->
     key = hashlib.sha256(cand["url"].encode("utf-8")).hexdigest()[:20]
     dest_dir = dest_dir.resolve() / f"{key}-{max_height}"
     dest_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest_dir).free < 10 * 1024**3:
+        raise fail("下载盘剩余空间不足 10 GiB，已暂停新增下载")
     height_filter = f"[height<={max_height}]" if max_height else ""
     cmd = ytdlp_base() + [
         "--no-playlist",
@@ -768,7 +837,7 @@ def download_mv(cand, dest_dir: Path, proxy, cookies, max_height: int = 1080) ->
     if ffmpeg:
         cmd += ["--ffmpeg-location", ffmpeg]
     cmd.append(cand["url"])
-    res = run_cmd(cmd, echo=True, check=False)
+    res = run_cmd(cmd, echo=True, check=False, timeout=300)
     for line in reversed(res.stdout.splitlines()) if res.rc == 0 else ():
         line = line.strip().strip('"')
         if not line:
@@ -817,7 +886,7 @@ def separate_vocals(wav: Path, out_dir: Path, device: str = "auto", *, song: str
             res = run_cmd(
                 [sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
                  "-d", on_device, "-o", staging, str(wav)],
-                echo=False, check=False,
+                echo=False, check=False, timeout=480,
             )
             candidate = Path(staging) / "htdemucs" / wav.stem / "vocals.wav"
             if res.rc == 0 and candidate.is_file() and candidate.stat().st_size > 1000:
@@ -3923,7 +3992,33 @@ def resolve_aligner_checkpoint(requested=None):
     return None
 
 
+@contextmanager
+def cache_lock(directory):
+    """进程崩溃后系统自动释放。锁文件不删除，避免并发进程锁住不同文件。"""
+    with (directory / ".ktv.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise fail("下载缓存正在使用中，请稍后再试") from exc
+        yield
+
+
 def pipeline(args, *, budget=None) -> dict:
+    # 直接用命令行指定缓存视频时也要保护，直到最后一次读取原片结束。
+    video = Path(args.video or args.song or "").expanduser()
+    if video.parent.parent.name == "v2" and re.fullmatch(r"[0-9a-f]{20}-\d+", video.parent.name) and video.is_file():
+        with cache_lock(video.parent):
+            return _pipeline(args, budget=budget)
+    return _pipeline(args, budget=budget)
+
+
+def _pipeline(args, *, budget=None) -> dict:
     _prepare_runtime()
     t0 = time.time()
     aligner_ckpt = resolve_aligner_checkpoint(getattr(args, "aligner_ckpt", None))
@@ -3996,8 +4091,10 @@ def pipeline(args, *, budget=None) -> dict:
     work, _ = prepare_dirs(base)
 
     duration = probe_duration(ffprobe, video)
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         raise fail("无法读取视频时长，文件可能损坏：%s" % video)
+    if args.max_duration and duration > args.max_duration:
+        raise fail("视频实际时长 %.3f 秒，超过 %g 分钟上限，已中止" % (duration, args.max_duration / 60))
     video_w, video_h = probe_video_resolution(ffprobe, video)
     play_res_x, play_res_y = ass_canvas_for_video(video_w, video_h)
     log("[画布] 视频 %dx%d → ASS PlayRes %dx%d" % (video_w, video_h, play_res_x, play_res_y))
@@ -4553,7 +4650,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="yt-dlp 视频最大高度（默认 1080；要 4K 传 2160，0=不限制）")
     p.add_argument("--search-count", type=int, default=5, help="搜索候选条数（会先播给模型看）")
     p.add_argument("--min-duration", type=float, default=60.0, help="候选最短时长（秒）")
-    p.add_argument("--max-duration", type=float, default=600.0, help="候选最长时长（秒）")
+    p.add_argument("--max-duration", type=duration_limit, default=600.0, help="候选及实际时长上限（秒），0 不限")
     p.add_argument("--proxy", default="", help="yt-dlp 代理，如 http://127.0.0.1:7890")
     p.add_argument("--cookies-from-browser", default="", help="yt-dlp 读取浏览器 Cookie，如 chrome/edge/firefox")
     p.add_argument("--lyrics-source", choices=["auto", "lrc", "asr"], default="auto",
