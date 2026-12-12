@@ -211,3 +211,168 @@ def test_stress_benchmark_reuses_identical_degradation_and_reports_separately(tm
     text = benchmark.build_report({"v3": clean}, {}, Path("dummy.pt"),
                                   stressed={"v3": first}, stress_seed=42)
     assert "真值边界" in text and "鲁棒性压力评测" in text
+
+
+def test_singer_id_exported_for_gtsinger_nus48e_and_pjs(tmp_path, monkeypatch):
+    # 1) PJS
+    pjs_root = tmp_path / "PJS_corpus_ver1.1"
+    for song in ("pjs001", "pjs002"):
+        d = pjs_root / song
+        d.mkdir(parents=True)
+        write_pcm(d / f"{song}_song.wav", np.full(19200, 10))
+        (d / f"{song}.lab").write_text(LAB, encoding="utf8")
+    pjs_clips = list(exporter.from_pjs(pjs_root))
+    assert pjs_clips and all(c.singer_id == "pjs:singer01" for c in pjs_clips)
+
+    # 2) GTSinger
+    gts_root = tmp_path / "GTSinger"
+    for folder, singer, word in (("Chinese", "ZH-Alto-1", "好"), ("Japanese", "JA-Tenor-1", "か"), ("English", "EN-Alto-2", "hi")):
+        seg_dir = gts_root / folder / singer / "Breathy" / f"song_{folder}" / "Breathy_Group"
+        seg_dir.mkdir(parents=True)
+        wav = seg_dir / "0000.wav"
+        write_pcm(wav, np.full(16000, 10))
+        wav.with_suffix(".json").write_text(
+            f'[{{"start_time": 0.1, "end_time": 0.6, "word": "{word}"}}]', encoding="utf8"
+        )
+    gts_clips = list(exporter.from_gtsinger(gts_root))
+    assert {(c.lang, c.singer_id) for c in gts_clips} == {
+        ("zh", "gtsinger:ZH-Alto-1"),
+        ("ja", "gtsinger:JA-Tenor-1"),
+        ("en", "gtsinger:EN-Alto-2"),
+    }
+
+    # 3) NUS-48E
+    nus_root = tmp_path / "NUS-48E"
+    wav = nus_root / "corpus" / "ADIZ" / "sing" / "01.wav"
+    wav.parent.mkdir(parents=True)
+    write_pcm(wav, np.full(16000, 10))
+    wav.with_suffix(".txt").write_text("0.1 0.3 HH\n0.3 0.6 AY\n", encoding="utf8")
+    tr = nus_root / "whisper_align" / "ADIZ" / "sing" / "01.json"
+    tr.parent.mkdir(parents=True)
+    tr.write_text('{"text": "hi"}', encoding="utf8")
+    dct = nus_root / "cmudict.dict"
+    dct.write_text("hi HH AY\n", encoding="utf8")
+    monkeypatch.setattr(exporter, "load_pronunciations", lambda p: {"hi": (("HH", "AY"),)})
+    monkeypatch.setattr(exporter, "nus_matches", lambda t, p, d: ([(0.1, 0.3, "HH"), (0.3, 0.6, "AY")], [(0, 2, "hi")]))
+    nus_clips = list(exporter.from_nus48e(nus_root, dct))
+    assert len(nus_clips) == 1 and nus_clips[0].singer_id == "nus48e:ADIZ"
+
+    # Export JSONL preserves singer_id
+    monkeypatch.setattr(exporter, "decode_audio", lambda ff, path: np.full(19200, 10, dtype=np.int16))
+    _, _, bundle = ja_ctc.load_backend()
+    train, val = exporter.export_clips(pjs_clips + gts_clips + nus_clips, tmp_path / "exported",
+                                       bundle.get_dict(star=None), None)
+    by_source = {row["source"]: row["singer_id"] for row in train + val}
+    assert by_source["pjs"] == "pjs:singer01"
+    assert by_source["gtsinger"].startswith("gtsinger:")
+    assert by_source["nus48e"] == "nus48e:ADIZ"
+
+
+def test_three_way_disjoint_song_splits_guard_and_outputs(tmp_path):
+    with pytest.raises(ValueError, match="train and dev"):
+        exporter.assert_disjoint_song_splits([{"song_id": "s1"}], [{"song_id": "s1"}], [{"song_id": "s3"}])
+    with pytest.raises(ValueError, match="train and test"):
+        exporter.assert_disjoint_song_splits([{"song_id": "s1"}], [{"song_id": "s2"}], [{"song_id": "s1"}])
+    with pytest.raises(ValueError, match="dev and test"):
+        exporter.assert_disjoint_song_splits([{"song_id": "s1"}], [{"song_id": "s2"}], [{"song_id": "s2"}])
+
+    source = tmp_path / "base"
+    out = tmp_path / "data_v4"
+    source.mkdir()
+    out.mkdir()
+    truth = {"line": {"start_s": 0.1, "end_s": 0.4, "text": "a"}}
+    rows = []
+    for i, lang in enumerate(("en", "ja", "zh") * 2):
+        wav = f"{i}.wav"
+        write_pcm(source / wav, np.full(8000, i + 1))
+        rows.append({"audio_path": wav, "lang": lang, "song_id": f"base-{i}", "truth": truth})
+    locked = {"audio_path": "hold.wav", "lang": "ja", "song_id": "test-only", "truth": truth}
+    write_pcm(source / "hold.wav", np.full(8000, 99))
+    base = source / "train.jsonl"
+    bench = source / "val.jsonl"
+    write_manifest(base, rows)
+    write_manifest(bench, [locked])
+
+    partitions = exporter.protected_split_inputs(base, bench, out, 0.25, 42)
+    write_pcm(out / "p1.wav", np.full(8000, 51))
+    write_pcm(out / "p2.wav", np.full(8000, 52))
+    p1 = {"audio_path": "p1.wav", "lang": "ja", "song_id": "pjs:pjs001", "singer_id": "pjs:singer01", "truth": truth}
+    p2 = {"audio_path": "p2.wav", "lang": "ja", "song_id": "pjs:pjs002", "singer_id": "pjs:singer01", "truth": truth}
+    train, dev = exporter.merge_pjs_split([p1], [p2], partitions, out)
+    assert (out / "train.jsonl").is_file()
+    assert (out / "dev.jsonl").is_file()
+    assert (out / "val.jsonl").is_file()
+    assert (out / "test.jsonl").is_file()
+    assert (out / "dev.jsonl").read_text(encoding="utf8") == (out / "val.jsonl").read_text(encoding="utf8")
+    test_rows = exporter.read_manifest(out / "test.jsonl")
+    exporter.assert_disjoint_song_splits(train, dev, test_rows)
+
+
+def test_train_save_every_epoch_and_dev_boundary_mae_selection_and_early_stop(tmp_path, monkeypatch):
+    torch_mod, torchaudio_mod, bundle = ja_ctc.load_backend()
+    tiny = trainer.TinyBundle(bundle)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for i, (text, freq) in enumerate((("hi", 220), ("go", 330))):
+        pcm = np.sin(np.arange(8000) * (2 * np.pi * freq / trainer.RATE)) * 6000
+        write_pcm(data_dir / f"{i}.wav", pcm)
+        word = {"text": text, "start_s": 0.08, "end_s": 0.43}
+        row = {"audio_path": f"{i}.wav", "text": text, "tokens": text, "lang": "en",
+               "duration_s": 0.5, "song_id": f"s-{i}", "singer_id": "test:1", "source": "smoke",
+               "truth": {"line": word, "words": [word]}}
+        write_manifest(data_dir / ("train.jsonl" if i == 0 else "dev.jsonl"), [row])
+
+    # Epoch 1 -> MAE 80, Epoch 2 -> MAE 45 (best!), Epoch 3 -> MAE 60 (stale 1), Epoch 4 -> MAE 70 (stale 2 -> early stop!)
+    # Even if val_ctc_loss keeps dropping, selection & early stopping must strictly follow dev_boundary_mae_ms.
+    mae_seq = iter([80.0, 45.0, 60.0, 70.0, 30.0])
+    eval_calls = []
+
+    def fake_dev_eval(t, ta, model, rows, vocab, device):
+        val = next(mae_seq)
+        eval_calls.append(val)
+        return {"dev_boundary_mae_ms": val, "dev_boundary_mae_by_lang": {"en": val},
+                "dev_boundary_failures": 0, "dev_boundary_eval_s": 0.01}
+
+    monkeypatch.setattr(trainer, "evaluate_dev_boundary_mae", fake_dev_eval)
+    out_dir = tmp_path / "run"
+    args = Namespace(
+        train=data_dir / "train.jsonl",
+        val=data_dir / "dev.jsonl",
+        out_dir=out_dir,
+        device="cpu",
+        epochs=5,
+        freeze_layers=1,
+        grad_accum=1,
+        batch_size=1,
+        batch_seconds=28,
+        log_every=0,
+        max_grad_norm=1.0,
+        lr=1e-4,
+        weight_decay=0.01,
+        balance_lang=False,
+        balanced_lang_sampling=False,
+        early_stop_patience=2,
+        save_every_epoch=True,
+        select_metric="dev_boundary_mae",
+        warmup_steps=1,
+        seed=42,
+        fp16=False,
+        data_aug=False,
+        augment=False,
+        mora_boundary_weight=0.0,
+        init_ckpt=None,
+        enable_boundary_head=True,
+        boundary_weights=(0.5, 1.0, 1.0),
+    )
+    trainer.train(args, torch_mod, tiny, torchaudio=torchaudio_mod)
+
+    assert eval_calls == [80.0, 45.0, 60.0, 70.0]
+    for ep in (1, 2, 3, 4):
+        assert (out_dir / f"epoch_{ep:02d}.pt").is_file()
+    assert not (out_dir / "epoch_05.pt").exists()
+    best_payload = torch_mod.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+    last_payload = torch_mod.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+    assert best_payload["meta"]["epoch"] == 2
+    assert best_payload["meta"]["validation"]["dev_boundary_mae_ms"] == 45.0
+    assert last_payload["meta"]["epoch"] == 4
+    assert last_payload["meta"]["validation"]["dev_boundary_mae_ms"] == 70.0

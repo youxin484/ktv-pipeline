@@ -3,6 +3,7 @@
 import argparse
 import math
 import random
+import statistics
 import sys
 import tempfile
 import time
@@ -15,10 +16,12 @@ if not __package__:
 
 import numpy as np
 
+import ja_ctc
 from ja_ctc import load_backend, load_aligner_model
 from ktv_pipeline import build_parser as pipeline_parser
 from training.acoustic_augmentation import augment_waveform
 from training.common import RATE, read_manifest, read_pcm, write_manifest, write_pcm
+from training.eval_benchmark import reference_errors
 from training.model_v3 import MODEL_VERSION, frame_boundary_loss
 
 
@@ -278,7 +281,64 @@ def optimizer_step(torch, model, batch, device, amp, criterion, optimizer, scale
     raise ValueError(f"{batch[0][0]['audio_path']}: non-finite loss or gradient in FP32")
 
 
-def train(args, torch, bundle):
+def evaluate_dev_boundary_mae(torch, torchaudio, model, rows, vocab, device):
+    """Evaluate clean dev 3-language 4-edge equal-weight MAE using the in-memory model."""
+    eval_start = time.perf_counter()
+    truth_rows = [row for row in rows if row.get("truth")]
+    if not truth_rows:
+        raise ValueError("--select-metric dev_boundary_mae requires truth boundaries in --val")
+    dual_head = hasattr(model, "boundary_head")
+    use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
+    by_language = {}
+    failures = 0
+    model.eval()
+    with torch.no_grad():
+        for row in truth_rows:
+            entry = None
+            try:
+                audio = torch.from_numpy(read_pcm(row["audio_path"])).unsqueeze(0)
+                readings, groups, convert = ja_ctc.tokenize_line(row["text"], row["lang"], vocab)
+                ids = [token for group in groups for mora in group for token in mora]
+                if not ids:
+                    raise ValueError("lyric has no MMS_FA targets")
+                block = [(row, readings, groups, convert, ids)]
+                with torch.autocast(device, dtype=torch.bfloat16, enabled=use_bf16):
+                    output = model(audio.to(device))
+                ctc = output[0].float().contiguous()
+                raw = (ctc, output[2][0].float().sigmoid()) if dual_head else ctc
+                emission, boundary = ja_ctc.alignment_emissions(raw)
+                rms = ja_ctc.frame_rms(audio, emission.size(1)) if boundary is not None else None
+                entry, = ja_ctc.decode_window(
+                    block, emission, 0, audio.size(1) / RATE / emission.size(1),
+                    torch, torchaudio, boundary=boundary, boundary_rms=rms,
+                    echo_gate_db=ja_ctc.DEFAULT_ECHO_GATE_DB,
+                )
+            except (RuntimeError, ValueError, OSError):
+                failures += 1
+            lang = row["lang"]
+            if lang not in by_language:
+                by_language[lang] = (defaultdict(list), defaultdict(int))
+            reference_errors(row, entry, by_language[lang][0], by_language[lang][1])
+
+    cell_means = []
+    per_lang = {}
+    for lang in sorted(by_language):
+        lang_errors, lang_expected = by_language[lang]
+        edges = [statistics.mean(lang_errors[key]) for key in lang_expected if lang_errors[key]]
+        if edges:
+            per_lang[lang] = round(statistics.mean(edges), 2)
+            cell_means.extend(edges)
+    if not cell_means:
+        raise ValueError("dev_boundary_mae produced no paired reference boundaries")
+    return {
+        "dev_boundary_mae_ms": round(statistics.mean(cell_means), 4),
+        "dev_boundary_mae_by_lang": per_lang,
+        "dev_boundary_failures": failures,
+        "dev_boundary_eval_s": round(time.perf_counter() - eval_start, 2),
+    }
+
+
+def train(args, torch, bundle, torchaudio=None):
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = "cuda" if args.device == "auto" and torch.cuda.is_available() else args.device
@@ -297,6 +357,13 @@ def train(args, torch, bundle):
     overlap = {row["song_id"] for row in train_rows} & {row["song_id"] for row in val_rows}
     if overlap:
         raise ValueError(f"song_id leakage between train and val: {sorted(overlap)}")
+
+    save_every_epoch = bool(getattr(args, "save_every_epoch", False))
+    select_metric = getattr(args, "select_metric", "val_ctc_loss")
+    if select_metric == "dev_boundary_mae" and torchaudio is None:
+        _, torchaudio, _ = load_backend()
+    if select_metric == "dev_boundary_mae" and not any(row.get("truth") for row in val_rows):
+        raise ValueError("--select-metric dev_boundary_mae requires truth boundaries in --val")
 
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -379,20 +446,32 @@ def train(args, torch, bundle):
                            val_boundary_frames=val_boundary_frames)
             boundary_log = (f"val_boundary_loss={boundary_loss:.5f} " if boundary_loss is not None
                             else "val_boundary_loss=n/a ")
-        if not all(math.isfinite(value) for value in metrics.values() if value is not None):
+        dev_mae_log = ""
+        if select_metric == "dev_boundary_mae":
+            dev_stats = evaluate_dev_boundary_mae(torch, torchaudio, model, val_rows, vocab, device)
+            metrics.update(dev_stats)
+            lang_parts = " ".join(f"{lang}={val:.2f}" for lang, val in dev_stats["dev_boundary_mae_by_lang"].items())
+            dev_mae_log = (
+                f"dev_boundary_mae_ms={dev_stats['dev_boundary_mae_ms']:.2f} "
+                f"({lang_parts} fail={dev_stats['dev_boundary_failures']} eval_s={dev_stats['dev_boundary_eval_s']:.1f}) "
+            )
+        if not all(math.isfinite(value) for value in metrics.values() if isinstance(value, (int, float))):
             raise ValueError("Non-finite training or validation metric")
         print(f"epoch={epoch} steps={step} train_ctc_loss={metrics['train_ctc_loss']:.5f} "
               f"val_ctc_loss={metrics['val_ctc_loss']:.5f} val_cer={metrics['val_cer']:.4f} "
-              f"{boundary_log}elapsed_s={time.perf_counter() - epoch_start:.2f}", flush=True)
+              f"{boundary_log}{dev_mae_log}elapsed_s={time.perf_counter() - epoch_start:.2f}", flush=True)
         save_checkpoint(torch, model, args.out_dir / "last.pt", vocab, args, epoch, metrics)
-        if (score := metrics["val_ctc_loss"]) < best:
+        if save_every_epoch:
+            save_checkpoint(torch, model, args.out_dir / f"epoch_{epoch:02d}.pt", vocab, args, epoch, metrics)
+        score = metrics["dev_boundary_mae_ms"] if select_metric == "dev_boundary_mae" else metrics["val_ctc_loss"]
+        if score < best:
             best = score
             stale_epochs = 0
             save_checkpoint(torch, model, args.out_dir / "best.pt", vocab, args, epoch, metrics)
         else:
             stale_epochs += 1
             if args.early_stop_patience and stale_epochs >= args.early_stop_patience:
-                print(f"early_stop epoch={epoch} stale_epochs={stale_epochs}", flush=True)
+                print(f"early_stop epoch={epoch} metric={select_metric} stale_epochs={stale_epochs}", flush=True)
                 break
     peak = torch.cuda.max_memory_allocated() / 2**20 if device == "cuda" else 0.0
     reserved = torch.cuda.max_memory_reserved() / 2**20 if device == "cuda" else 0.0
@@ -499,6 +578,10 @@ def main(argv=None):
     sampler.add_argument("--balanced-lang-sampling", action="store_true",
                          help="near-equal language quotas with at most five copies per sample each epoch")
     parser.add_argument("--early-stop-patience", type=int, default=3, help="0 关闭早停")
+    parser.add_argument("--save-every-epoch", action="store_true",
+                        help="每轮额外独立保存 epoch_XX.pt（不覆盖前轮）")
+    parser.add_argument("--select-metric", choices=["val_ctc_loss", "dev_boundary_mae"], default="val_ctc_loss",
+                        help="选择 best.pt 与早停依据的验证指标")
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fp16", action="store_true")
@@ -537,7 +620,7 @@ def main(argv=None):
     if args.smoke_test:
         smoke_test(args, torch, torchaudio, bundle)
     else:
-        _, peak, reserved = train(args, torch, bundle)
+        _, peak, reserved = train(args, torch, bundle, torchaudio=torchaudio)
         print(f"cuda_peak_allocated_mib={peak:.1f} cuda_peak_reserved_mib={reserved:.1f}")
 
 

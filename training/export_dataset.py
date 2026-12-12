@@ -45,6 +45,7 @@ class Clip:
     truth: Interval | None = None
     words: tuple[Interval, ...] = ()
     morae: tuple[Interval, ...] = ()
+    singer_id: str = ""
 
 
 def cached_songs(root):
@@ -109,6 +110,7 @@ def from_nus48e(root, dictionary_path):
     dictionary = load_pronunciations(dictionary_path)
     corpus = root / "corpus"
     for audio in sorted(corpus.glob("*/sing/*.wav")):
+        singer = audio.relative_to(corpus).parts[0]
         transcript = root / "whisper_align" / audio.relative_to(corpus).with_suffix(".json")
         phones, matches = nus_matches(transcript, audio.with_suffix(".txt"), dictionary)
         groups = []
@@ -127,7 +129,7 @@ def from_nus48e(root, dictionary_path):
             start = max(0.0, phrase.start - 0.35, phones[first - 1][1] if first else 0)
             stop = min(phrase.end + 0.35, phones[end][0] if end < len(phones) else float("inf"))
             yield Clip(audio, phrase.text, "en", f"nus48e:{audio.stem}", "nus48e",
-                       start, stop, phrase, words)
+                       start, stop, phrase, words, singer_id=f"nus48e:{singer}")
 
 
 GTS_LANGS = {"Chinese": "zh", "Japanese": "ja", "English": "en"}
@@ -205,7 +207,8 @@ def from_gtsinger(root):
                 next_start = groups[i + 1][0].start if i + 1 < len(groups) else float("inf")
                 yield Clip(audio, phrase.text, lang, song_id, "gtsinger",
                            max(previous_end, phrase.start - 0.25),
-                           min(next_start, phrase.end + 0.25), phrase, members)
+                           min(next_start, phrase.end + 0.25), phrase, members,
+                           singer_id=f"gtsinger:{parts[0]}")
 
 
 def blind_song_ids(root):
@@ -320,7 +323,8 @@ def from_pjs(root, manual=None):
             raise ValueError(f"{audio}: missing PJS phoneme labels")
         for phrase, members in group_words(pjs_morae(lab), "ja"):
             yield Clip(audio, phrase.text, "ja", f"pjs:{song}", "pjs",
-                       max(0.0, phrase.start - 0.15), phrase.end + 0.15, phrase, morae=members)
+                       max(0.0, phrase.start - 0.15), phrase.end + 0.15, phrase, morae=members,
+                       singer_id="pjs:singer01")
 
 
 def parse_textgrid(path):
@@ -539,7 +543,8 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
             key = hashlib.sha256(repr((path.resolve(), start, end, clip.text, clip.lang)).encode()).hexdigest()[:24]
             relative = f"audio/{key}.wav"
             row = {"audio_path": relative, "text": clip.text, "tokens": tokens, "lang": clip.lang,
-                   "duration_s": duration, "song_id": clip.song_id, "source": clip.source}
+                   "duration_s": duration, "song_id": clip.song_id, "singer_id": clip.singer_id,
+                   "source": clip.source}
             if clip.truth:
                 if not (start / RATE - 0.001 <= clip.truth.start < clip.truth.end <= end / RATE + 0.001):
                     continue
@@ -587,9 +592,22 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
     return train, val
 
 
+def assert_disjoint_song_splits(train, dev, test):
+    """Hard guard: train, dev, and test must share zero song_id values pairwise."""
+    splits = {
+        "train": {row["song_id"] for row in train},
+        "dev": {row["song_id"] for row in dev},
+        "test": {row["song_id"] for row in test},
+    }
+    for left, right in (("train", "dev"), ("train", "test"), ("dev", "test")):
+        shared = sorted(splits[left] & splits[right])
+        if shared:
+            raise ValueError(f"song_id overlap between {left} and {right}: {shared}")
+
+
 def protected_split_inputs(base, benchmark, out, dev_ratio, seed):
     if out.resolve() in {base.resolve().parent, benchmark.resolve().parent}:
-        raise ValueError("write v3.5 exports to a new directory to preserve the original manifests")
+        raise ValueError("write protected splits to a new directory to preserve the original manifests")
     rows, held_out = read_manifest(base), read_manifest(benchmark)
     if not held_out or not all(row.get("truth") for row in held_out):
         raise ValueError("the protected benchmark must have reference boundaries")
@@ -597,11 +615,12 @@ def protected_split_inputs(base, benchmark, out, dev_ratio, seed):
     if protected_ids.intersection(row["song_id"] for row in rows):
         raise ValueError("base training and protected benchmark share song IDs")
     train, val = split_by_language_and_song(rows, dev_ratio, seed)
+    assert_disjoint_song_splits(train, val, held_out)
     return train, val, held_out
 
 
 def merge_pjs_split(train, val, base_splits, out):
-    """Merge with a song-level development split of the old training set."""
+    """Merge with a song-level development split of the old training set and lock test.jsonl."""
     base_train, base_val, benchmark = base_splits
     locked_ids = {row["song_id"] for row in base_train + base_val + benchmark}
     if any(row["song_id"] in locked_ids for row in train + val):
@@ -628,13 +647,19 @@ def merge_pjs_split(train, val, base_splits, out):
                 path = str(audio)
             yield {**row, "audio_path": Path(path).as_posix()}
 
+    merged_train = list(portable(base_train)) + train
+    merged_dev = list(portable(base_val)) + val
+    locked_test = list(portable(benchmark))
+    assert_disjoint_song_splits(merged_train, merged_dev, locked_test)
+
     write_manifest(out / "pjs_train.jsonl", train)
     write_manifest(out / "pjs_val.jsonl", val)
-    train, val = list(portable(base_train)) + train, list(portable(base_val)) + val
-    write_manifest(out / "train.jsonl", train)
-    write_manifest(out / "val.jsonl", val)
-    write_manifest(out / "manifest.jsonl", train + val)
-    return train, val
+    write_manifest(out / "train.jsonl", merged_train)
+    write_manifest(out / "dev.jsonl", merged_dev)
+    write_manifest(out / "val.jsonl", merged_dev)
+    write_manifest(out / "test.jsonl", locked_test)
+    write_manifest(out / "manifest.jsonl", merged_train + merged_dev)
+    return merged_train, merged_dev
 
 
 def main(argv=None):
@@ -647,7 +672,7 @@ def main(argv=None):
     parser.add_argument("--pjs-manual-labels", type=Path, help="override the detected pjs-manual-labels directory")
     parser.add_argument("--base-train-manifest", type=Path, help="existing trilingual training split to mix with PJS")
     parser.add_argument("--benchmark-manifest", type=Path, help="immutable held-out benchmark; never used for training or early stopping")
-    parser.add_argument("--base-dev-ratio", type=float, default=0.10, help="held-out song proportion within base training")
+    parser.add_argument("--base-dev-ratio", type=float, default=0.15, help="held-out song proportion within base training")
     parser.add_argument("--exclude-blind-output", type=Path, help="只读本地 MV 标题，用于排除同曲语料")
     parser.add_argument("--nus-dict", type=Path, help="CMU pronunciation dictionary，默认在 NUS-48E 根目录")
     parser.add_argument("--max-output-fraction", type=float, help="允许进入训练的本地 output 片段比例上限")
