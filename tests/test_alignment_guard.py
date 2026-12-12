@@ -211,3 +211,65 @@ def test_default_checkpoint_prefers_installed_v35(tmp_path, monkeypatch):
     assert ktv.resolve_aligner_checkpoint(v3) == v3
     assert ktv.resolve_aligner_checkpoint(v2) == v2
     assert ktv.resolve_aligner_checkpoint("baseline") is None
+
+
+def test_masked_pinyin_window_rejected_before_native_backtracking(monkeypatch):
+    torch, audio, bundle = ctc.load_backend()
+    vocab = bundle.get_dict(star=None)
+    text = "等到放晴的那天也许我会比较好一点"
+    readings, groups, convert = ctc.tokenize_line(text, "zh", vocab)
+    ids = [label for group in groups for mora in group for label in mora]
+    assert len(ids) == 47 and ids[43] == vocab["d"]
+    scores = torch.zeros(1, 100, len(vocab))
+    scores[:, :50, 1:] = -torch.inf
+    block = [({"text": text}, readings, groups, convert, ids)]
+    monkeypatch.setattr(audio.functional, "forced_align", lambda *_: pytest.fail("unreachable trellis"))
+    with pytest.raises(ctc.CtcPathError, match="44/47"):
+        ctc.decode_window(block, scores, 0, .02, torch, audio, line_limits=[(0, 1.86)])
+
+
+@pytest.mark.parametrize("ids, frames", [([1, 1], 2), ([1], 0), ([0], 1), ([3], 2), ([], 1)])
+def test_invalid_ctc_window(ids, frames):
+    torch, audio, _ = ctc.load_backend()
+    with pytest.raises(ctc.CtcPathError):
+        ctc.decode_window([({}, [], [], None, ids)], torch.zeros(1, frames, 3), 0, .02, torch, audio)
+
+
+def test_native_index_error_retries_acoustically_and_skips_symbols(monkeypatch):
+    import numpy as np
+
+    torch, audio, bundle = ctc.load_backend()
+    vocab = bundle.get_dict(star=None)
+    scores = torch.full((1, 50, len(vocab)), -50.)
+    scores[:, :, 0] = 0
+    for i, char in enumerate("dian"):
+        scores[:, 5 + i, vocab[char]] = 10
+
+    def predict(_):
+        return scores
+
+    predict.close = lambda: None
+    monkeypatch.setattr(ctc, "emission_predictor", lambda *a, **kw: predict)
+    monkeypatch.setattr(ctc, "calibrated_lrc_starts", lambda rows, onsets=None: {0: .1} if onsets is not None else {})
+    native = audio.functional.forced_align
+    calls = []
+
+    def forced_align(emission, targets):
+        calls.append(emission.shape[-1])
+        if len(calls) == 1:
+            raise IndexError("invalid backtrack")
+        return native(emission, targets)
+
+    monkeypatch.setattr(audio.functional, "forced_align", forced_align)
+    fixed = [{"text": ""}, {"text": "♫ …"}, {"text": "点", "lrc_start": .1}]
+    row, = ctc.align_lyrics(fixed, None, [], language="zh", device="cpu", log=lambda _: None,
+                            read_wav=lambda _: (np.zeros(16000, dtype=np.float32), 16000))
+    assert calls[0] > calls[1] == len(vocab)
+    assert row["text"] == "点" and row["start"] == pytest.approx(.1)
+
+
+def test_title_only_query_skips_isolated_intro_credit():
+    rows = [{"text": "歌手 - 歌名", "lrc_start": .18}, {"text": "歌词", "lrc_start": 29}]
+    assert ktv.drop_lrc_title_credit(rows, "歌名") == rows[1:]
+    rows[1]["lrc_start"] = 2
+    assert ktv.drop_lrc_title_credit(rows, "歌名") == rows

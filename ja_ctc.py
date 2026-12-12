@@ -1489,6 +1489,10 @@ def repair_acoustic_timeline(entries, lyrics, references, activity, duration, de
     count = reallocate_collapsed_runs(entries, duration, activity, references, language)
     if count:
         log(f"[空隙分配] {count} 句已按发音拍数联合恢复")
+class CtcPathError(ValueError):
+    """This time window cannot accommodate the requested CTC path."""
+
+
 def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="ja",
                  asr_words=(), seam_silences=None, checkpoint=None, collect_metrics=False,
                  echo_gate_db=DEFAULT_ECHO_GATE_DB, activity=None):
@@ -1502,12 +1506,17 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
     lyrics = []
     for line in fixed:
         text = line["text"].strip()
+        if not any(ch.isalnum() for ch in text):
+            continue
         readings, by_mora, line_convert = tokenize_line(text, language, vocab, convert)
         ids = [token for reading in by_mora for mora in reading for token in mora]
         if not ids:
             raise ValueError(f"歌词行无法转换为 MMS_FA 音素：{text}")
         lyrics.append(({**line, "text": text}, readings, by_mora, line_convert, ids))
 
+    if not lyrics:
+        raise ValueError("没有可对齐的歌词")
+    fixed = [item[0] for item in lyrics]
     samples, sample_rate = read_wav(audio)
     if activity is None:
         activity = VocalActivityProfile(samples, sample_rate)
@@ -1559,6 +1568,8 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
         span_end = right / bundle.sample_rate
         chunk = waveform[:, left:right]
         emission, boundary = alignment_emissions(predict(chunk))
+        if not emission.shape[1]:
+            raise CtcPathError(f"{offset:.2f}s 的 CTC 窗没有可用帧")
         seconds_per_frame = (span_end - offset) / emission.shape[1]
         rms = activity.centers(offset, seconds_per_frame, emission.shape[1]) if boundary is not None else None
         # Padded audio gives the encoder context. The trellis may only consume
@@ -1597,7 +1608,14 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
 
     try:
         # Phase 2: no local ASR repairs are allowed before these passes.
-        entries = [row for window in windows for row in decode_macro(window)]
+        try:
+            entries = [row for window in windows for row in decode_macro(window)]
+        except CtcPathError as exc:
+            if not references and len(windows) == 1:
+                raise
+            log(f"[MMS_FA] 初始分窗无解，改用全曲声学搜索：{exc}")
+            references, line_limits = {}, {}
+            entries = decode_macro(AlignmentWindow(0, len(lyrics), 0.0, duration))
         if not references:
             references = calibrated_lrc_starts(entries)
             line_limits = limits_by_stamp(references)
@@ -1767,6 +1785,9 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
                   line_limits=None, max_tail_extension=4.0):
     acoustic_scores = emission
     target = [token for _, _, _, _, ids in lyrics for token in ids]
+    if not target or any(not item[4] for item in lyrics) or any(
+            not 0 < label < emission.shape[2] for label in target):
+        raise CtcPathError(f"{offset:.2f}s 的 CTC 窗含空行或非法音素")
     if line_limits and any(line_limits):
         emission = constrain_ctc_lines(lyrics, emission, target, line_limits, offset, seconds_per_frame, torch)
     elif start_biases or token_guides:
@@ -1785,6 +1806,8 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
             priors[pos] = (lo - 0.08, hi + 0.08, guide_weight)
         base_tokens = target.copy()
         for pos, (lo, hi, weight) in priors.items():
+            if not 0 <= pos < len(target):
+                continue
             token = base_tokens[pos]
             prev = base_tokens[pos - 1] if pos else None
             following = base_tokens[pos + 1] if pos + 1 < len(target) else None
@@ -1794,11 +1817,27 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
                 target[pos] = emission.shape[2] + len(columns) - 1
         if columns:
             emission = torch.cat([emission, *columns], dim=-1).contiguous()
+    # Blank remains available throughout our masks. Earliest placement is
+    # therefore sufficient, including the mandatory blank between repeats.
+    # TorchAudio can backtrack out of bounds on an unreachable masked path.
+    finite = torch.isfinite(emission[0]).cpu().numpy()
+    frame = 0
+    for pos, label in enumerate(target):
+        if pos and label == target[pos - 1]:
+            frame += 1
+        while frame < len(finite) and not finite[frame, label]:
+            frame += 1
+        if frame >= len(finite):
+            raise CtcPathError(f"{offset:.2f}s 的 CTC 窗第 {pos + 1}/{len(target)} 个音素无可用帧")
+        frame += 1
     targets = torch.tensor([target], dtype=torch.int32)
-    path, scores = torchaudio.functional.forced_align(emission, targets)
+    try:
+        path, scores = torchaudio.functional.forced_align(emission, targets)
+    except IndexError as exc:
+        raise CtcPathError(f"{offset:.2f}s 的 CTC 窗回溯越界") from exc
     spans = torchaudio.functional.merge_tokens(path[0], scores[0])
     if [span.token for span in spans] != target or not torch.isfinite(scores).all():
-        raise ValueError(f"{offset:.2f}s 的 CTC 窗未找到完整路径，请核对歌词和段界")
+        raise CtcPathError(f"{offset:.2f}s 的 CTC 窗未找到完整路径，请核对歌词和段界")
 
     entries = []
     cursor = 0

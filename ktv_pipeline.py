@@ -2112,7 +2112,10 @@ def drop_lrc_title_credit(lines, song):
     parts = re.split(r"\s+[-–—]\s+", lines[0]["text"], maxsplit=1)
     if len(parts) == 2:
         a, b = (_norm_song(clean_lrc_query(part)) for part in parts)
-        if a and b and _norm_song(clean_lrc_query(song)) in {a + b, b + a}:
+        query = _norm_song(clean_lrc_query(song))
+        intro_credit = (len(lines) > 1 and lines[0].get("lrc_start", math.inf) <= 1
+                        and lines[1].get("lrc_start", 0) >= 10 and query in {a, b})
+        if a and b and (query in {a + b, b + a} or intro_credit):
             log("[歌词] 跳过同步歌词里的歌名与歌手署名")
             return lines[1:]
     return lines
@@ -3781,6 +3784,11 @@ def pipeline(args, *, budget=None) -> dict:
         log(ASR_LYRICS_WARNING, "警告")
     lyrics_fallback_reason = ""
     if lrc_lines:
+        if not args.language and lang_code == "en":
+            text = "".join(lrc_lines)
+            if (not re.search(r"[\u3041-\u30fa\uff66-\uff9f]", text)
+                    and len(re.findall(r"[\u3400-\u9fff]", text)) > sum(ch.isalpha() for ch in text) / 2):
+                lang_code = "zh"
         if use_lrc:
             lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
         log("[信息] 使用歌词文本：%s" % lrc_meta.get("source", "?"))
