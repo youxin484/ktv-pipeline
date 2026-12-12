@@ -1217,7 +1217,33 @@ def accept_candidate(before, after, lo, hi, activity=None, language=""):
     return True
 
 
-def repair_cue_order(entries, lyrics, duration, decode_interval, log, *, references, activity=None, language=""):
+def local_reason(exc, first, stop, start, end):
+    return {"type": type(exc).__name__, "line": first + 1, "last_line": stop,
+            "start": round(start, 3), "end": round(end, 3), "message": str(exc)[:240]}
+
+
+def estimated_cues(rows, begin, end, language, activity, reason):
+    """Only the failed interval gets approximate timing. Never move its neighbors."""
+    weights = [cue_units(row, language) for row in rows]
+    span, mass = end - begin, sum(weights)
+    out = []
+    for i, (row, weight) in enumerate(zip(rows, weights)):
+        left = begin + span * sum(weights[:i]) / mass
+        right = end if i == len(rows) - 1 else begin + span * sum(weights[:i+1]) / mass
+        voiced = activity.voiced_bounds(left, right) if activity is not None else None
+        if voiced and voiced[1] - voiced[0] >= minimum_cue_duration(row, language):
+            left, right = voiced
+        text = row["text"]
+        silent = ass_silent_indices(text)
+        chars = weighted_glyph_times(text, left, right, language)
+        clean = {k: v for k, v in row.items() if not k.startswith(("_ctc_", "_boundary_"))}
+        out.append({**clean, "start": left, "end": right, "_word_timed": False,
+                    "chars": [None if j in silent else pair for j, pair in enumerate(chars)],
+                    "_timing_fallback": True, "_alignment_fallback": reason})
+    return out
+
+
+def repair_cue_order(entries, lyrics, duration, decode_interval, log, *, references, activity=None, language="", prior=None):
     """Re-decode a conflicting run between neighboring cues in lyric order."""
     bad = {i for i, row in enumerate(entries) if not 0 <= row["start"] < row["end"] <= duration}
     for i, (a, b) in enumerate(zip(entries, entries[1:])):
@@ -1237,17 +1263,28 @@ def repair_cue_order(entries, lyrics, duration, decode_interval, log, *, referen
             if 0 <= begin < end <= duration and end - begin >= 0.15:
                 break
             if first == 0 and last == len(entries) - 1:
-                raise ValueError(f"第 {first + 1}–{last + 1} 句倒流，合法相邻锚点间没有可用的 CTC 搜索窗")
+                begin, end = 0.0, duration
+                break
             # The lines immediately outside a reversal can also belong to
             # the displaced run. Find a usable bracket before re-decoding.
             first = max(0, first - 1)
             last = min(len(entries) - 1, last + 1)
-        corrected = decode_interval(lyrics[first:last + 1], begin, end)
-        if not accept_candidate(entries[first:last + 1], corrected, begin, end, activity, language):
-            raise ValueError(f"第 {first + 1}–{last + 1} 句倒流，局部 CTC 越界或产生更大断层")
-        for i, row in enumerate(corrected, first):
-            entries[i] = {**entries[i], **row, "_ctc_order_repair_window": (begin, end)}
-        log(f"[时间轴护栏] 第 {first + 1}–{last + 1} 句已在 {begin:.2f}–{end:.2f}s 局部重对齐")
+        block = slice(first, last + 1)
+        try:
+            corrected = decode_interval(lyrics[block], begin, end)
+            if not accept_candidate(entries[block], corrected, begin, end, activity, language):
+                raise CtcPathError("局部 CTC 越界或产生更大断层")
+        except (ValueError, IndexError, RuntimeError) as exc:
+            reason = local_reason(exc, first, last + 1, begin, end)
+            if prior and ordered_cues(prior[block], begin, end):
+                entries[block] = [{**row, "_alignment_fallback": reason} for row in prior[block]]
+            else:
+                entries[block] = estimated_cues(entries[block], begin, end, language, activity, reason)
+            log(f"[时间轴护栏] 第 {first + 1}–{last + 1} 句局部恢复：{exc}")
+        else:
+            for i, row in enumerate(corrected, first):
+                entries[i] = {**entries[i], **row, "_ctc_order_repair_window": (begin, end)}
+            log(f"[时间轴护栏] 第 {first + 1}–{last + 1} 句已在 {begin:.2f}–{end:.2f}s 局部重对齐")
         bad.difference_update(range(first, last + 1))
 
 
@@ -1475,6 +1512,7 @@ def repair_acoustic_timeline(entries, lyrics, references, activity, duration, de
                              log, *, starts, ends, guides, language):
     for i, stamp in references.items():
         entries[i]["_lrc_reference"] = stamp
+    prior = entries.copy()
     # Phase 3: trusted structural repairs first, bounded acoustic details second.
     repair_lrc_drift(entries, lyrics, duration, decode_interval, log, references=references,
                      activity=activity, language=language)
@@ -1484,7 +1522,7 @@ def repair_acoustic_timeline(entries, lyrics, references, activity, duration, de
     recover_late_cue_onsets(entries, lyrics, activity, None, decode_interval, log,
                             references=references, starts=starts, language=language)
     repair_cue_order(entries, lyrics, duration, decode_interval, log, references=references,
-                     activity=activity, language=language)
+                     activity=activity, language=language, prior=prior)
     # Phase 4: retain usable vocal space for residual consecutive collapses.
     count = reallocate_collapsed_runs(entries, duration, activity, references, language)
     if count:
@@ -1504,17 +1542,22 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
         convert = pykakasi.kakasi().convert
     vocab = bundle.get_dict(star=None)
     lyrics = []
+    token_errors = {}
     for line in fixed:
         text = line["text"].strip()
         if not any(ch.isalnum() for ch in text):
             continue
-        readings, by_mora, line_convert = tokenize_line(text, language, vocab, convert)
-        ids = [token for reading in by_mora for mora in reading for token in mora]
-        if not ids:
-            raise ValueError(f"歌词行无法转换为 MMS_FA 音素：{text}")
+        try:
+            readings, by_mora, line_convert = tokenize_line(text, language, vocab, convert)
+            ids = [token for reading in by_mora for mora in reading for token in mora]
+            if not ids:
+                raise ValueError("歌词行无法转换为 MMS_FA 音素")
+        except (ValueError, IndexError, KeyError) as exc:
+            token_errors[len(lyrics)] = exc
+            readings, by_mora, line_convert, ids = [], [], None, []
         lyrics.append(({**line, "text": text}, readings, by_mora, line_convert, ids))
 
-    if not lyrics:
+    if not lyrics or len(token_errors) == len(lyrics):
         raise ValueError("没有可对齐的歌词")
     fixed = [item[0] for item in lyrics]
     samples, sample_rate = read_wav(audio)
@@ -1561,7 +1604,9 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
     predict = emission_predictor(torch, bundle, device, log, checkpoint=checkpoint)
     local_pass = False
 
-    def decode_interval(block, start, end, token_guides=None, guide_weight=36):
+    def decode_interval(block, start, end, token_guides=None, guide_weight=36, *, constrained=True):
+        if any(not lyric[4] for lyric in block):
+            raise CtcPathError("窗口包含无法罗马化的歌词")
         left = max(0, round((start - 3) * bundle.sample_rate))
         right = min(waveform.shape[-1], round((end + 3) * bundle.sample_rate))
         offset = left / bundle.sample_rate
@@ -1589,10 +1634,10 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
                              token_guides=token_guides, guide_weight=guide_weight,
                              collect_metrics=collect_metrics, boundary=boundary,
                              boundary_limits=(start, end), boundary_rms=rms, echo_gate_db=echo_gate_db,
-                             line_limits=[line_limits.get(item[0].get("lrc_start")) for item in block],
+                             line_limits=[line_limits.get(item[0].get("lrc_start")) for item in block] if constrained else None,
                              max_tail_extension=0.35 if local_pass else 4.0)
 
-    def decode_macro(window):
+    def decode_macro(window, *, recover=False):
         first, last = window.first_line, window.stop_line
         log(f"MMS_FA 第 {first + 1}–{last} 句 {window.start:.2f}–{window.end:.2f}s")
         block = lyrics[first:last]
@@ -1600,7 +1645,33 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
             {j: span for j, span in guides.get(i, {}).items() if window.start <= span[0] < window.end}
             for i in range(first, last)
         )) if language == "en" else None
-        rows = decode_interval(block, window.start, window.end, priors, guide_weight=18)
+        try:
+            rows = decode_interval(block, window.start, window.end, priors, guide_weight=18)
+        except (ValueError, IndexError) as exc:
+            if not recover:
+                raise
+            lo, hi = window.start, window.end
+            if len(block) > 1:
+                # Split the failing window around an anchor. Neighboring macro
+                # windows keep their original path, clocks and boundary masks.
+                mid = (first + last) // 2
+                pivot = references.get(mid, starts.get(mid, (None,))[0])
+                weights = [cue_units(item[0], language) for item in block]
+                ratio = sum(weights[:mid-first]) / sum(weights)
+                if pivot is None or not lo + 0.2 < pivot < hi - 0.2:
+                    pivot = lo + (hi - lo) * ratio
+                return (decode_macro(AlignmentWindow(first, mid, lo, pivot), recover=True)
+                        + decode_macro(AlignmentWindow(mid, last, pivot, hi), recover=True))
+            failure = token_errors.get(first, exc)
+            log(f"[MMS_FA] 第 {first + 1} 句 {lo:.2f}–{hi:.2f}s 局部重试：{failure}")
+            try:
+                # Retain the owned interval and silence mask, relax only this cue's LRC prior.
+                rows = decode_interval(block, lo, hi, constrained=False)
+            except (ValueError, IndexError) as retry:
+                failure = token_errors.get(first, retry)
+                rows = estimated_cues([block[0][0]], lo, hi, language, activity,
+                                      local_reason(failure, first, last, lo, hi))
+                log(f"[MMS_FA] 第 {first + 1} 句仅按发音单位分配：{failure}")
         for row in rows:
             row["_ctc_window"] = (window.start, window.end)
             row.setdefault("_ctc_raw_chars", row["chars"].copy())
@@ -1608,14 +1679,7 @@ def align_lyrics(fixed, audio, interludes, *, read_wav, device, log, language="j
 
     try:
         # Phase 2: no local ASR repairs are allowed before these passes.
-        try:
-            entries = [row for window in windows for row in decode_macro(window)]
-        except CtcPathError as exc:
-            if not references and len(windows) == 1:
-                raise
-            log(f"[MMS_FA] 初始分窗无解，改用全曲声学搜索：{exc}")
-            references, line_limits = {}, {}
-            entries = decode_macro(AlignmentWindow(0, len(lyrics), 0.0, duration))
+        entries = [row for window in windows for row in decode_macro(window, recover=True)]
         if not references:
             references = calibrated_lrc_starts(entries)
             line_limits = limits_by_stamp(references)
@@ -1753,29 +1817,22 @@ def pull_isolated_prefix(entry, start_hint=None, floor=0.0):
 
 def constrain_ctc_lines(lyrics, emission, target, line_limits, offset, hop, torch):
     """Give each cue its own label columns, preserving CTC runs across cue edges."""
-    owners = [bounds for line, bounds in zip(lyrics, line_limits, strict=True) for _ in line[4]]
     aliases, columns = {}, []
-    first = 0
-    while first < len(target):
-        label = target[first]
-        stop = first + 1
-        while stop < len(target) and target[stop] == label:
-            stop += 1
-        bounds = owners[first:stop]
-        if all(bounds):
-            lo = min(a for a, _ in bounds)
-            hi = max(b for _, b in bounds)
-            key = (label, lo, hi)
-            if key not in aliases:
-                col = emission[:, :, label:label + 1].clone()
-                a = max(0, math.ceil((lo - offset) / hop - 1e-7))
-                b = max(0, math.floor((hi - offset) / hop + 1e-7))
-                col[:, :a] = -torch.inf
-                col[:, b:] = -torch.inf
-                aliases[key] = emission.shape[2] + len(columns)
-                columns.append(col)
-            target[first:stop] = [aliases[key]] * (stop - first)
-        first = stop
+    for pos, (label, bounds) in enumerate(zip(target, (
+            bounds for line, bounds in zip(lyrics, line_limits, strict=True) for _ in line[4]), strict=True)):
+        if bounds is None:
+            continue
+        lo, hi = bounds
+        key = (label, lo, hi)
+        if key not in aliases:
+            col = emission[:, :, label:label + 1].clone()
+            a = max(0, math.ceil((lo - offset) / hop - 1e-7))
+            b = max(0, math.floor((hi - offset) / hop + 1e-7))
+            col[:, :a] = -torch.inf
+            col[:, b:] = -torch.inf
+            aliases[key] = emission.shape[2] + len(columns)
+            columns.append(col)
+        target[pos] = aliases[key]
     return torch.cat([emission, *columns], dim=-1).contiguous() if columns else emission
 
 
@@ -1788,8 +1845,22 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
     if not target or any(not item[4] for item in lyrics) or any(
             not 0 < label < emission.shape[2] for label in target):
         raise CtcPathError(f"{offset:.2f}s 的 CTC 窗含空行或非法音素")
+    separator = None
     if line_limits and any(line_limits):
+        original = target.copy()
         emission = constrain_ctc_lines(lyrics, emission, target, line_limits, offset, seconds_per_frame, torch)
+        # Two equal phonemes on opposite sides of a cue edge now have distinct
+        # masks. Require a real blank frame between them, just as native CTC does.
+        edges = {i for i in range(1, len(target))
+                 if original[i] == original[i-1] and target[i] != target[i-1]}
+        if edges:
+            separator = emission.shape[2]
+            # Tiny monotonic tie-breaker avoids TorchAudio forced_align's backtrack bug on flat blank copies.
+            ramp = torch.linspace(0.0, -1e-4, emission.shape[1], device=emission.device, dtype=emission.dtype)
+            sep_col = emission[:, :, :1] + ramp[None, :, None]
+            emission = torch.cat([emission, sep_col], dim=-1).contiguous()
+            target = [token for i, label in enumerate(target)
+                      for token in ((separator, label) if i in edges else (label,))]
     elif start_biases or token_guides:
         # Alias the selected line's first label so its time prior never affects
         # identical acoustic labels in the other lines. Keep CTC repeat rules.
@@ -1833,12 +1904,14 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
     targets = torch.tensor([target], dtype=torch.int32)
     try:
         path, scores = torchaudio.functional.forced_align(emission, targets)
-    except IndexError as exc:
-        raise CtcPathError(f"{offset:.2f}s 的 CTC 窗回溯越界") from exc
+    except (IndexError, RuntimeError) as exc:
+        raise CtcPathError(f"{offset:.2f}s 的 CTC 窗回溯失败：{exc}") from exc
     spans = torchaudio.functional.merge_tokens(path[0], scores[0])
     if [span.token for span in spans] != target or not torch.isfinite(scores).all():
         raise CtcPathError(f"{offset:.2f}s 的 CTC 窗未找到完整路径，请核对歌词和段界")
 
+    if separator is not None:
+        spans = [span for span in spans if span.token != separator]
     entries = []
     cursor = 0
     for i, (line, readings, by_mora, line_convert, _) in enumerate(lyrics):
@@ -1859,7 +1932,7 @@ def decode_window(lyrics, emission, offset, seconds_per_frame, torch, torchaudio
         if line_limits and line_limits[i] is not None:
             lo, hi = line_limits[i]
             if not lo - 1e-7 <= start < end <= hi + 1e-7:
-                raise ValueError(f"{offset:.2f}s 的 CTC 窗越过已核验的歌词区间")
+                raise CtcPathError(f"窗内第 {i + 1} 句 {start:.3f}–{end:.3f}s 越过 {lo:.3f}–{hi:.3f}s")
         entries.append({
             **line,
             "start": start,

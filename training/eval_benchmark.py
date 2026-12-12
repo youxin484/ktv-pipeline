@@ -33,7 +33,9 @@ def reference_errors(row, entry, errors, expected):
         expected["句尾"] += 1
         if entry:
             errors["句首"].append(abs(entry["start"] - line["start_s"]) * 1000)
-            errors["句尾"].append(abs(entry["end"] - line["end_s"]) * 1000)
+            delta = (entry["end"] - line["end_s"]) * 1000
+            errors["句尾"].append(abs(delta))
+            errors.setdefault("句尾偏差", []).append(delta)
     cursor = 0
     for word in truth.get("words", []):
         expected["词首"] += 1
@@ -142,8 +144,11 @@ def evaluate_cached(cases, checkpoint, device, asr_model, *, echo_gate_db=None):
             )
             if not entries or len(entries) != len(fixed):
                 raise ValueError("CTC returned fewer entries than expected")
-            row["ctc_lines"] = len(entries)
             for entry in entries:
+                if entry.get("_timing_fallback"):
+                    row["fallback_lines"] += 1
+                    continue
+                row["ctc_lines"] += 1
                 row["confidence"].append(entry["_ctc_confidence"])
                 spans = [span for span in entry["_ctc_metric_chars"] if span is not None]
                 row["char_count"] += len(spans)
@@ -198,16 +203,28 @@ def build_report(reference, cached, checkpoint, by_language=None, *, reference_c
                   "真值时间相对于清单所指 WAV 的开头。", "",
                   "| 语种 | 模型 | 边界 | 已配对/总数 | MAE (ms) | 中位数 (ms) | <50ms | <100ms |",
                   "|---|---|---|---:|---:|---:|---:|---:|"]
+        signed = []
         for lang, title in (("zh", "中文"), ("ja", "日语"), ("en", "英语"), (None, "总体")):
             for label, overall in results.items():
                 group = overall if lang is None else (language_results or {}).get(label, {}).get(lang)
                 if group is None:
                     continue
                 errors, expected, _ = group
+                if deltas := errors.get("句尾偏差"):
+                    ordered = sorted(deltas)
+                    n = len(ordered)
+                    signed.append(f"| {title} | {label} | {n} | {statistics.mean(deltas):+.2f} | "
+                                  f"{statistics.median(deltas):+.2f} | {ordered[(n - 1) // 10]:+.2f} | "
+                                  f"{ordered[n - 1 - n // 10]:+.2f} | "
+                                  f"{sum(d < 0 for d in deltas)} | {sum(d > 0 for d in deltas)} |")
                 for key, n in expected.items():
                     values = errors[key]
                     lines.append(f"| {title} | {label} | {key} | {len(values)}/{n} | " +
                                  " | ".join(boundary_metrics(values)) + " |")
+        if signed:
+            lines += ["", "句尾有符号偏差（预测减真值，单位 ms）。负值为提前截尾，正值为拖尾，零值均不计入方向次数。", "",
+                      "| 语种 | 模型 | 已配对 | 均值 | 中位数 | P10 | P90 | 提前 | 拖尾 |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|---:|", *signed]
         for label, (_, _, failures) in results.items():
             if failures:
                 lines += ["", f"{label} 对齐失败 {len(failures)} 条", ""]

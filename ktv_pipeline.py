@@ -1700,6 +1700,45 @@ def _song_tempo_reference(entries, activity, language, offset=0.0):
     return statistics.median(rates), (statistics.median(peaks) if peaks else None)
 
 
+def preserve_word_break(entry, activity, language):
+    """Prevent proportional smoothing of a weak line from sweeping through a known pause."""
+    from ja_ctc import silent_sweep_stalls
+
+    text, raw = entry["text"], entry.get("_ctc_raw_chars")
+    if not raw or len(raw) != len(text) or not re.search(r"[A-Za-z]\s+[A-Za-z]", text):
+        return
+    stalls = silent_sweep_stalls(entry, activity, audit=True)
+    start, end = entry["start"], entry["end"]
+    ref = entry.get("_lrc_reference")
+    if not stalls and ref is None:
+        return
+    for a, b in activity.silence_runs(start, end, ratio=0.12, min_dur=0.45):
+        overlaps_stall = any(a < right and b > left for _, left, right in stalls)
+        # A verified onset after the break excludes the preceding phrase's sustain.
+        if ref is not None and abs(ref - b) <= 0.20 and end - b >= minimum_cue_duration(entry, language):
+            proposal = dict(entry, start=b, chars=weighted_glyph_times(text, b, end, language))
+        elif overlaps_stall:
+            # Only split the sweep when a raw word onset agrees with the measured gap.
+            cut = next((m.start() for m in re.finditer(r"(?<=\s)[A-Za-z]", text)
+                        if raw[m.start()] and abs(raw[m.start()][0] - b) <= 0.20), None)
+            if (not cut or b - a > 1.45 or a - start < minimum_cue_duration({"text": text[:cut]}, language)
+                    or end - b < minimum_cue_duration({"text": text[cut:]}, language)):
+                continue
+            chars = (weighted_glyph_times(text[:cut], start, a, language)
+                     + weighted_glyph_times(text[cut:], b, end, language))
+            last = max((i for i in range(cut) if i not in ass_silent_indices(text)), default=None)
+            if last is None:
+                continue
+            proposal = dict(entry, chars=chars, _boundary_pauses={last})
+        else:
+            continue
+        for j in ass_silent_indices(text):
+            proposal["chars"][j] = None
+        if not silent_sweep_stalls(proposal, activity, audit=True):
+            entry.update(proposal)
+            return
+
+
 def smooth_low_confidence_sweeps(entries, vocal_audio=None, *, language="", offset=0.0):
     """Apply one weighted sweep inside each accepted acoustic interval."""
     activity = vocal_audio
@@ -1758,6 +1797,8 @@ def smooth_low_confidence_sweeps(entries, vocal_audio=None, *, language="", offs
         entry["_boundary_pauses"] = set()
         entry["_sweep_smoothed"] = True
         entry["_sweep_before_smoothing"] = original
+        if activity is not None and not offset:
+            preserve_word_break(entry, activity, language)
         smoothed += 1
     return smoothed
 
@@ -2298,6 +2339,75 @@ def clean_lrc_query(text):
     text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]|【[^】]*】", " ", text)
     text = re.split(r"(?:^|\s)(?:feat|ft|featuring)\.?\s+", text, maxsplit=1, flags=re.I)[0]
     return " ".join(text.strip(" 「」『』-–—").split())
+
+
+def split_merged_lrc(lines, duration, language, *, activity=None, words=()):
+    """保留原 LRC 缓存。只在有可靠时间槽的多段东亚歌词上生成子句锚点。"""
+    result = []
+    cjk = re.compile(r"[\u3041-\u30ff\u3400-\u9fff々\uff66-\uff9f]")
+    for i, row in enumerate(lines):
+        text = row["text"]
+        start = row.get("lrc_start")
+        end = lines[i + 1].get("lrc_start") if i + 1 < len(lines) else duration
+        if (not all(isinstance(t, (int, float)) and math.isfinite(t) for t in (start, end))
+                or not 0 <= start < end <= duration or end - start < 8 or row.get("trans")):
+            result.append(row)
+            continue
+        # 英文串内部空格不构成分句点，句读符号留在前句。
+        cuts = {m.end() for m in re.finditer(r"\s+|[，、。！？；…]+", text)
+                if m.start() and m.end() < len(text)
+                and (cjk.match(text[m.start()-1]) or cjk.match(text[m.end()]))}
+        width = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+        long_line = len(cjk.findall(text)) >= 18 or width >= 40
+        if not cuts or len(cjk.findall(text)) < 8 or (not long_line and len(cuts) < 3):
+            result.append(row)
+            continue
+
+        # 有些合并行只保留了一部分分隔符。仅当相邻字都匹配 ASR 且人声确有长停顿时补切。
+        indexes = [j for j, ch in enumerate(text) if ch.isalnum()]
+        transcript = [(ch, a, b) for word, a, b, *_ in words if start - 1 <= a < end
+                      for ch in word if ch.isalnum()]
+        match = difflib.SequenceMatcher(None, "".join(text[j] for j in indexes).lower(),
+                                       "".join(t[0] for t in transcript).lower(), autojunk=False)
+        hits = {indexes[a+j]: transcript[b+j][1:] for a, b, size in match.get_matching_blocks()
+                for j in range(size)}
+        if len(hits) < 0.60 * len(indexes):
+            hits.clear()
+        gaps = activity.silence_runs(start, end, ratio=0.12, min_dur=1.5) if activity is not None else []
+        inside = [(a, b) for a, b in gaps if a > start + 0.5 and b < end - 0.5]
+        if not long_line and len(inside) < 3:
+            result.append(row)
+            continue
+        for j in sorted(hits):
+            if (j - 1 in hits and cjk.match(text[j]) and cjk.match(text[j-1])
+                    and any(hits[j-1][0] <= a + 0.25 and abs(hits[j][0] - b) <= 0.65
+                            for a, b in inside)):
+                cuts.add(j)
+        points = [0, *sorted(cuts), len(text)]
+        parts = [(a, b, text[a:b].strip()) for a, b in zip(points, points[1:]) if text[a:b].strip()]
+        if (len(parts) < 2 or end - start < 1.5 * len(parts)
+                or any(sum(ch.isalnum() for ch in part) < 2 for _, _, part in parts)):
+            result.append(row)
+            continue
+        weights = [cue_units({"text": part}, language) for _, _, part in parts]
+        # 排除末尾长间奏，按拍数分配先验，匹配充分时吸附到实际发声起点。
+        finish = gaps[-1][0] if gaps and gaps[-1][1] >= end - 0.5 else end
+        if finish - start < 1.5 * len(parts):
+            result.append(row)
+            continue
+        cursor = start
+        for k, (a, b, part) in enumerate(parts):
+            stamp = start + (finish - start) * sum(weights[:k]) / sum(weights)
+            onset = next((hits[j][0] for j in range(a, min(b, a + 3)) if j in hits), None)
+            if k and onset is not None and abs(onset - stamp) <= max(2.0, (finish - start) * 0.25):
+                stamp = onset
+            if k and (len(inside) == len(parts) - 1 or (not long_line and len(inside) >= len(parts) - 1)):
+                attack = float(inside[k-1][1])
+                stamp = onset if onset is not None and abs(onset - attack) <= 0.7 else attack
+            stamp = min(finish - (len(parts) - k) * 0.75, max(stamp, cursor))
+            result.append({**row, "text": part, "lrc_start": stamp})
+            cursor = stamp + 0.75
+    return result
 
 
 def drop_lrc_title_credit(lines, song):
@@ -4219,6 +4329,7 @@ def _pipeline(args, *, budget=None) -> dict:
 
     entries = None
     alignment = "stable_ts"
+    fallback_reasons = []
     interludes = []
     activity = None
     if lang_code in {"ja", "zh", "en"}:
@@ -4259,6 +4370,13 @@ def _pipeline(args, *, budget=None) -> dict:
             skipped_markers = len(fixed) - len(ctc_fixed)
             if skipped_markers:
                 log("[对齐] MMS_FA 跳过 %d 行纯音乐符号（无可对齐音素）" % skipped_markers)
+            if lyrics_source_used == "lrclib":
+                split = split_merged_lrc(ctc_fixed, duration, lang_code, activity=activity, words=anchors)
+                if len(split) != len(ctc_fixed):
+                    log(f"[LRC 拆句] {len(ctc_fixed)} 行 → {len(split)} 句")
+                    ctc_fixed = split
+                    (work / "lyrics_fixed.txt").write_text(
+                        "\n".join(f"{i}|{line['text']}" for i, line in enumerate(split, 1)), encoding="utf-8")
             texts = [line["text"] for line in ctc_fixed]
             missing = (missing_english_refrain_anchors(texts, anchors)
                        if lang_code == "en" and anchors and args.asr_model in {"tiny", "base", "small"} else 0)
@@ -4286,14 +4404,23 @@ def _pipeline(args, *, budget=None) -> dict:
                                    **({"echo_gate_db": args.echo_gate_db}
                                       if getattr(args, "echo_gate_db", None) is not None else {}),
                                    **({"checkpoint": aligner_ckpt} if aligner_ckpt else {}))
-            if entries:
-                alignment = "mms_fa"
-                log("MMS_FA 对齐完成：%d 行" % len(entries))
+            if not entries:
+                raise ValueError("MMS_FA 未返回可用歌词行")
+            for entry in entries:
+                reason = entry.get("_alignment_fallback")
+                if reason and reason not in fallback_reasons:
+                    fallback_reasons.append(reason)
+            alignment = "mms_fa"
+            log("MMS_FA 对齐完成：%d 行" % len(entries))
         except AlignerCheckpointError as exc:
             raise fail(str(exc)) from exc
         except Exception as exc:
+            fallback_reasons.append({"type": type(exc).__name__, "line": 1, "last_line": len(fixed),
+                                     "start": 0.0, "end": duration, "message": str(exc)[:240]})
             log(f"MMS_FA 对齐失败，回退 stable-ts（{type(exc).__name__}）：{exc}", "警告")
     else:
+        fallback_reasons.append({"type": "UnsupportedLanguage", "line": 1, "last_line": len(fixed),
+                                 "start": 0.0, "end": duration, "message": lang_code or "unknown"})
         log(f"MMS_FA 词表转换暂不支持 {lang_code or '未识别语种'}，使用 stable-ts", "提示")
     if vocals and not interludes and alignment == "stable_ts":
         interludes = detect_interlude_silences(vocals)
@@ -4306,6 +4433,9 @@ def _pipeline(args, *, budget=None) -> dict:
         emit("align", "强制对齐：model.align() 按歌词行取词级时间")
         entries = entries_from_align(model, asr_audio, fixed, lang_code or None)
         if not entries:
+            alignment = "asr"
+            fallback_reasons.append({"type": "StableTsEmpty", "line": 1, "last_line": len(fixed),
+                                     "start": 0.0, "end": duration, "message": "stable-ts 未返回可用歌词行"})
             log("[警告] 强制对齐失败，回退 ASR 段匹配", "警告")
             if result is None:
                 result = transcribe_audio(model, asr_audio, lang_code)
@@ -4439,6 +4569,7 @@ def _pipeline(args, *, budget=None) -> dict:
         "lyrics_source": lyrics_source_used,
         "warnings": warnings,
         "timeline_warnings": issues,
+        "alignment_fallback_reason": fallback_reasons,
         "aligner_checkpoint": str(aligner_ckpt) if aligner_ckpt and alignment == "mms_fa" else None,
     }
     (work / "meta.json").write_text(

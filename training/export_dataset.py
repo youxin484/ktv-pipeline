@@ -279,9 +279,10 @@ def pjs_morae(path):
         elif name in {"N", "cl", "q"}:
             morae.append(Interval(phone.start, phone.end, "ん" if name == "N" else "っ"))
             consonant = None
-        elif name.rstrip(":") in PJS_VOWELS and name.rstrip(":"):
+        # Only fold devoiced vowels. N is a moraic nasal, n a consonant.
+        elif (vowel := name.removesuffix(":").lower()) in PJS_SYLLABLES[""]:
             initial = consonant.text if consonant else ""
-            spelling = PJS_SYLLABLES[initial][name.rstrip(":")]
+            spelling = PJS_SYLLABLES[initial][vowel]
             morae.append(Interval(consonant.start if consonant else phone.start, phone.end, spelling))
             consonant = None
         elif name in PJS_SYLLABLES:

@@ -383,6 +383,8 @@ def _run_song(song: str, args) -> dict:
         "aligner_checkpoint": summary.get("aligner_checkpoint"),
         "lyrics_source": summary.get("lyrics_source"),
         "warnings": summary.get("warnings", []),
+        "timeline_warnings": summary.get("timeline_warnings", []),
+        "alignment_fallback_reason": summary.get("alignment_fallback_reason", []),
         "tail_stats": summary.get("tail_stats"),
         "elapsed_sec": round(time.time() - t0, 1),
         "api": tokens,
@@ -433,6 +435,18 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def alignment_summary(summary):
+    backend = summary.get("alignment") or "unknown"
+    path = summary.get("aligner_checkpoint") if backend == "mms_fa" else None
+    return {
+        "backend": backend,
+        "checkpoint": re.split(r"[\\/]", str(path))[-1] if path else None,
+        "lyrics_source": summary.get("lyrics_source") or "unknown",
+        "timeline_warnings": len(summary.get("timeline_warnings") or []),
+        "local_fallbacks": len(summary.get("alignment_fallback_reason") or []) if backend == "mms_fa" else 0,
+    }
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     kp._fix_console()
@@ -465,6 +479,7 @@ def main(argv=None) -> int:
         try:
             summary = run_song(song, args)
             results.append(summary)
+            print("【对齐】" + json.dumps(alignment_summary(summary), ensure_ascii=False))
             for warning in summary.get("warnings", []):
                 print(warning)
             if args.ass_only:
