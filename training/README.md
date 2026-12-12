@@ -137,3 +137,37 @@ python auto_ktv.py "歌名" --aligner-ckpt models/song-mms-v3.pt
 ```
 
 用带 `truth` 的清单量化句、词边界误差。缓存歌曲评估会复用 Demucs 人声，用相同的本地 ASR 锚点对比两版权重，并将报告写到 `training/eval_report.md`。首次执行缓存歌曲评估可能需要下载尚未缓存的 ASR 权重。避免用训练歌曲做最终对比。可通过 `--report` 指定报告路径。
+
+## v3.5 数据与训练脚手架
+
+[日语边界诊断](../docs/song-mms-v35-diagnosis.md)记录了 567 条日语基准片段的复算、离群误差贡献和仅 CTC 对照。
+
+PJS 导出只读取 `pjs*_song.wav`，将 HTK 音素时间合并成假名拍，并在 `truth.morae` 写入精确的片段相对时间和字符索引。若原始标签末拍超出 WAV，仅保留有完整覆盖的假名拍。可在 PJS 根目录或其父目录放入 `pjs-manual-labels`，也可用 `--pjs-manual-labels DIR` 指定。提供手校版时优先同歌 v2 标签，其次手校 v1，找不到该歌的手校文件时使用原始标签。参见 [PJS 语料说明](https://sites.google.com/site/shinnosuketakamichi/research-topics/pjs_corpus) 和 [手校标签说明](https://github.com/UtaUtaUtau/pjs-manual-labels)。
+
+从仓库根目录执行。将第一个参数路径替换为本机 PJS 解压位置。
+
+```powershell
+.\.venv\Scripts\python.exe training/export_dataset.py --from-pjs "<PJS_corpus_ver1.1 目录>" `
+  --base-train-manifest training/data_v2/train.jsonl --benchmark-manifest training/data_v2/val.jsonl `
+  --out-dir training/data_v35 --val-ratio 0.20 --base-dev-ratio 0.10 --seed 42 --workers 4
+```
+
+`data_v35/train.jsonl` 和 `data_v35/val.jsonl` 是开发集。PJS 及旧训练清单各自按歌曲切分再合并。原 3,568 条验证基准保留为最终对比，导出检查歌曲 ID 和完全相同的 PCM 波形。`pjs_train.jsonl` 和 `pjs_val.jsonl` 记录独立的 PJS 划分。
+
+```powershell
+.\.venv\Scripts\python.exe training/train_mms_ctc.py --train training/data_v35/train.jsonl --val training/data_v35/val.jsonl `
+  --init-ckpt models/song-mms-v3.pt --enable-boundary-head --out-dir training/runs/song-mms-v35 `
+  --device cuda --epochs 5 --freeze-layers 18 --batch-size 1 --grad-accum 4 --fp16 `
+  --lr 1e-5 --seed 42 --balanced-lang-sampling --augment --mora-boundary-weight 0.25
+```
+
+`--balanced-lang-sampling` 尽量等分每个 epoch 的语种配额，并限制每条样本每轮最多五次。`--augment` 只用于训练输入，包括带直达声的稀疏混响、轻度滤波或饱和、窄带/打击乐样/有色噪声、增益及次级声路微延迟。输入样本数、直达声时间原点和标签保持一致。PJS 假名拍边界以较低权重作为辅助任务，与原有双头检查点兼容。
+
+```powershell
+.\.venv\Scripts\python.exe training/eval_benchmark.py --ckpt training/runs/song-mms-v35/best.pt `
+  --reference-ckpt models/song-mms-v3.pt --manifest training/data_v2/val.jsonl `
+  --train-manifest training/data_v35/train.jsonl --robustness-stress --stress-seed 42 `
+  --device cuda --report training/runs/song-mms-v35/eval_report.md
+```
+
+压力项给两版权重施加相同的固定种子混响和 3–8 dB 干扰，另表显示结果。干净集维持原评分口径。

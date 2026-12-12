@@ -1,6 +1,7 @@
 """Compare original and fine-tuned MMS_FA on reference clips and cached songs."""
 
 import argparse
+import random
 import statistics
 import sys
 from collections import defaultdict
@@ -11,6 +12,7 @@ if not __package__:
 
 import ja_ctc
 import ktv_pipeline as ktv
+from training.acoustic_augmentation import augment_waveform
 from training.common import RATE, language_for, no_voice_label, read_manifest, read_pcm
 from training.export_dataset import cached_songs
 
@@ -51,16 +53,21 @@ def reference_errors(row, entry, errors, expected):
 
 
 def evaluate_reference(rows, torch, torchaudio, bundle, checkpoint, device, *, by_language=None,
-                       echo_gate_db=ja_ctc.DEFAULT_ECHO_GATE_DB):
+                       echo_gate_db=ja_ctc.DEFAULT_ECHO_GATE_DB, stress_seed=None):
     errors, expected = defaultdict(list), defaultdict(int)
     vocab = bundle.get_dict(star=None)
     predict = ja_ctc.emission_predictor(torch, bundle, device, print, checkpoint=checkpoint)
     failures = []
     try:
-        for row in rows:
+        for i, row in enumerate(rows):
             entry = None
             try:
-                audio = torch.from_numpy(read_pcm(row["audio_path"])).unsqueeze(0)
+                audio = torch.from_numpy(read_pcm(row["audio_path"]))
+                if stress_seed is not None:
+                    seed = stress_seed + i
+                    audio = augment_waveform(audio, rng=random.Random(seed),
+                                             generator=torch.Generator().manual_seed(seed), stress=True)
+                audio = audio.unsqueeze(0)
                 readings, groups, convert = ja_ctc.tokenize_line(row["text"], row["lang"], vocab)
                 ids = [token for group in groups for mora in group for token in mora]
                 if not ids:
@@ -172,19 +179,28 @@ def cell(text):
     return str(text).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
 
-def build_report(reference, cached, checkpoint, by_language=None, *, reference_checkpoint=None):
+def build_report(reference, cached, checkpoint, by_language=None, *, reference_checkpoint=None,
+                 stressed=None, stressed_by_language=None, stress_seed=None):
     lines = ["# MMS_FA 对齐对比", "", f"微调权重：{cell(checkpoint.resolve())}", ""]
     if reference_checkpoint is not None:
         lines += [f"对照权重：{cell(reference_checkpoint.resolve())}", ""]
-    if reference:
-        lines += ["## 真值边界", "",
-                  "误差为绝对误差。失败或无法映射的边界计入总数，误差与命中率按已配对边界计算。",
+    for title, results, language_results, is_stress in (
+        ("真值边界", reference, by_language, False),
+        ("鲁棒性压力评测（混响与低信噪比）", stressed, stressed_by_language, True),
+    ):
+        if not results:
+            continue
+        lines += [f"## {title}", ""]
+        if is_stress:
+            lines += [f"共享同一验证清单、时间真值和随机种子（{stress_seed}）。"
+                      "两版权重使用相同的混响和 3–8 dB 干扰，直达声的时间原点不变。", ""]
+        lines += ["误差为绝对误差。失败或无法映射的边界计入总数，误差与命中率按已配对边界计算。",
                   "真值时间相对于清单所指 WAV 的开头。", "",
                   "| 语种 | 模型 | 边界 | 已配对/总数 | MAE (ms) | 中位数 (ms) | <50ms | <100ms |",
                   "|---|---|---|---:|---:|---:|---:|---:|"]
         for lang, title in (("zh", "中文"), ("ja", "日语"), ("en", "英语"), (None, "总体")):
-            for label, overall in reference.items():
-                group = overall if lang is None else (by_language or {}).get(label, {}).get(lang)
+            for label, overall in results.items():
+                group = overall if lang is None else (language_results or {}).get(label, {}).get(lang)
                 if group is None:
                     continue
                 errors, expected, _ = group
@@ -192,7 +208,7 @@ def build_report(reference, cached, checkpoint, by_language=None, *, reference_c
                     values = errors[key]
                     lines.append(f"| {title} | {label} | {key} | {len(values)}/{n} | " +
                                  " | ".join(boundary_metrics(values)) + " |")
-        for label, (_, _, failures) in reference.items():
+        for label, (_, _, failures) in results.items():
             if failures:
                 lines += ["", f"{label} 对齐失败 {len(failures)} 条", ""]
                 lines += [f"- {cell(error)}" for error in failures]
@@ -226,6 +242,9 @@ def main(argv=None):
     parser.add_argument("--reference-ckpt", type=Path, help="对照权重，例如 v2，默认原版 MMS_FA")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--train-manifest", type=Path, help="验证歌曲互斥，并标明缓存歌曲是否用于训练")
+    parser.add_argument("--robustness-stress", action="store_true",
+                        help="add a separately scored, deterministic noisy/reverberant copy of the benchmark")
+    parser.add_argument("--stress-seed", type=int, default=42)
     parser.add_argument("--output-dir", type=Path, help="缓存歌曲根目录（通常为 output）")
     parser.add_argument("--report", type=Path, default=Path(__file__).resolve().with_name("eval_report.md"))
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -234,6 +253,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not (args.manifest or args.output_dir):
         parser.error("provide --manifest and/or --output-dir")
+    if args.robustness_stress and not args.manifest:
+        parser.error("--robustness-stress requires --manifest")
+    if args.stress_seed < 0:
+        parser.error("--stress-seed must be non-negative")
     if not args.ckpt.is_file():
         parser.error(f"checkpoint does not exist: {args.ckpt}")
     if args.reference_ckpt is not None and not args.reference_ckpt.is_file():
@@ -255,6 +278,7 @@ def main(argv=None):
     if args.output_dir and not cases:
         parser.error("no usable songs with cached vocals and entries_debug.json")
     reference, cached, by_language = {}, {}, {}
+    stressed, stressed_by_language = {}, {}
     reference_label = f"对照（{args.reference_ckpt.stem}）" if args.reference_ckpt else "原版"
     for label, checkpoint in ((reference_label, args.reference_ckpt), ("微调", args.ckpt)):
         gate = {"echo_gate_db": args.echo_gate_db} if args.echo_gate_db is not None else {}
@@ -262,6 +286,12 @@ def main(argv=None):
             by_language[label] = {}
             reference[label] = evaluate_reference(rows, torch, torchaudio, bundle, checkpoint, device,
                                                   by_language=by_language[label], **gate)
+        if args.robustness_stress:
+            stressed_by_language[label] = {}
+            stressed[label] = evaluate_reference(
+                rows, torch, torchaudio, bundle, checkpoint, device,
+                by_language=stressed_by_language[label], stress_seed=args.stress_seed, **gate,
+            )
         if cases:
             cached[label] = evaluate_cached(cases, checkpoint, device, args.asr_model, **gate)
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -287,7 +317,8 @@ def main(argv=None):
         if len(scores) == 2:
             notes.append(f"三语、四类边界等权 MAE：{reference_label} {scores[reference_label]:.2f} ms，"
                          f"微调 {scores['微调']:.2f} ms。")
-    report = build_report(reference, cached, args.ckpt, by_language, reference_checkpoint=args.reference_ckpt)
+    report = build_report(reference, cached, args.ckpt, by_language, reference_checkpoint=args.reference_ckpt, stressed=stressed,
+                          stressed_by_language=stressed_by_language, stress_seed=args.stress_seed)
     if notes:
         report = report.replace("## ", "\n".join(notes) + "\n\n## ", 1)
     args.report.write_text(report, encoding="utf-8")

@@ -17,6 +17,7 @@ import numpy as np
 
 from ja_ctc import load_backend, load_aligner_model
 from ktv_pipeline import build_parser as pipeline_parser
+from training.acoustic_augmentation import augment_waveform
 from training.common import RATE, read_manifest, read_pcm, write_manifest, write_pcm
 from training.model_v3 import MODEL_VERSION, frame_boundary_loss
 
@@ -59,18 +60,34 @@ def samples_from_manifest(path, vocab):
     return rows
 
 
-def balanced_epoch(rows, rng, cap=5):
-    """Sample a fixed-size epoch with per-item weight proportional to 1/sqrt(N)."""
+def balanced_epoch(rows, rng, cap=5, *, equal=False):
+    """Sample a fixed-size epoch using tempered counts or near-equal language quotas."""
+    if not rows:
+        return []
     groups = defaultdict(list)
     for row in rows:
         groups[row["lang"]].append(row)
-    largest = max(map(len, groups.values()))
-    weights = {lang: len(group) * min(cap, math.sqrt(largest / len(group)))
-               for lang, group in groups.items()}
-    target = {lang: len(rows) * weight / sum(weights.values()) for lang, weight in weights.items()}
-    quotas = {lang: max(1, int(count)) for lang, count in target.items()}
-    for lang in sorted(target, key=lambda k: (quotas[k] - target[k], k))[:len(rows) - sum(quotas.values())]:
-        quotas[lang] += 1
+    if equal:
+        if cap < 1:
+            raise ValueError("the per-sample repeat cap must be at least one")
+        capacities = {lang: len(group) * cap for lang, group in groups.items()}
+        quotas = dict.fromkeys(sorted(groups), 0)
+        remaining = len(rows)
+        while remaining:
+            available = [lang for lang in quotas if quotas[lang] < capacities[lang]]
+            share, extra = divmod(remaining, len(available))
+            for i, lang in enumerate(available):
+                count = min(capacities[lang] - quotas[lang], share + (i < extra))
+                quotas[lang] += count
+                remaining -= count
+    else:
+        largest = max(map(len, groups.values()))
+        weights = {lang: len(group) * min(cap, math.sqrt(largest / len(group)))
+                   for lang, group in groups.items()}
+        target = {lang: len(rows) * weight / sum(weights.values()) for lang, weight in weights.items()}
+        quotas = {lang: max(1, int(count)) for lang, count in target.items()}
+        for lang in sorted(target, key=lambda k: (quotas[k] - target[k], k))[:len(rows) - sum(quotas.values())]:
+            quotas[lang] += 1
     selected = []
     for lang, group in groups.items():
         full, remaining = divmod(quotas[lang], len(group))
@@ -90,20 +107,37 @@ class BatchLoss:
         return self.ctc if not self.supervised_frames else self.ctc + self.boundary.dot(self.boundary.new_tensor(weights))
 
 
-def training_losses(ctc, boundary_logits, rows, frames, durations):
+def training_losses(ctc, boundary_logits, rows, frames, durations, *, mora_weight=0.0):
     if boundary_logits is None:
         return BatchLoss(ctc, None, 0)
     channels, count = frame_boundary_loss(boundary_logits, rows, frames, durations)
+    if mora_weight:
+        indices = [i for i, row in enumerate(rows)
+                   if (truth := row.get("truth") or {}).get("morae") and not truth.get("words")]
+        if indices:
+            # Treat PJS morae as auxiliary supervision. Keep the lexical head
+            # and its checkpoint layout; give the auxiliary onset/offset less weight.
+            auxiliary = [{"truth": {"words": rows[i]["truth"]["morae"]}} for i in indices]
+            mora_channels, mora_count = frame_boundary_loss(
+                boundary_logits[indices], auxiliary, [frames[i] for i in indices],
+                [durations[i] for i in indices],
+            )
+            if mora_count:
+                weights = channels.new_tensor((1.0, mora_weight, mora_weight))
+                channels = (channels * count + mora_channels * weights * mora_count) / (count + mora_count)
+                count += mora_count
     return BatchLoss(ctc, channels, count)
 
 
-def forward_sample(torch, model, row, device, amp, criterion, *, augment=False, greedy=False):
+def forward_sample(torch, model, row, device, amp, criterion, *, augment=False, greedy=False, mora_weight=0.0):
     # MMS_FA's wrapper normalizes across the whole input tensor. A single
     # unpadded utterance keeps normalization identical to inference.
     audio = torch.from_numpy(read_pcm(row["audio_path"])).to(device)
     if not 0.4 * RATE <= audio.numel() <= 15 * RATE:
         raise ValueError(f"{row['audio_path']}: expected 0.4–15 seconds per clip")
-    if augment:
+    if augment == "online":
+        audio = augment_waveform(audio, rate=RATE)
+    elif augment:
         gain = 10 ** (random.uniform(-3.0, 3.0) / 20)
         noise = audio.square().mean().sqrt() * random.uniform(0, 0.025)
         audio = (audio * gain + torch.randn_like(audio) * noise).clamp(-1, 1)
@@ -122,25 +156,27 @@ def forward_sample(torch, model, row, device, amp, criterion, *, augment=False, 
         raise ValueError(f"{row['audio_path']}: not enough encoder frames for CTC target")
     loss = criterion(log_probs.float().transpose(0, 1),
                      torch.tensor(ids, device=device, dtype=torch.long), [frames], [len(ids)])
-    losses = training_losses(loss, boundary_logits, [row], [frames], [audio.numel() / RATE])
+    losses = training_losses(loss, boundary_logits, [row], [frames], [audio.numel() / RATE], mora_weight=mora_weight)
     if not greedy:
         return losses
     path = log_probs[0].argmax(-1).unique_consecutive().tolist()
     return losses, [[label for label in path if label != 0]]
 
 
-def forward_batch(torch, model, rows, device, amp, criterion, *, augment=False, greedy=False):
+def forward_batch(torch, model, rows, device, amp, criterion, *, augment=False, greedy=False, mora_weight=0.0):
     if len(rows) == 1:
         return forward_sample(torch, model, rows[0], device, amp, criterion,
-                              augment=augment, greedy=greedy)
+                              augment=augment, greedy=greedy, mora_weight=mora_weight)
     audios = [torch.from_numpy(read_pcm(row["audio_path"])) for row in rows]
     lengths = torch.tensor([audio.numel() for audio in audios], device=device)
     if any(not 0.4 * RATE <= audio.numel() <= 15 * RATE for audio in audios):
         raise ValueError("expected 0.4–15 seconds per clip")
+    if augment == "online":
+        audios = [augment_waveform(audio.to(device), rate=RATE) for audio in audios]
     signal = torch.nn.utils.rnn.pad_sequence(audios, batch_first=True).to(device)
     mask = torch.arange(signal.shape[1], device=device)[None, :] < lengths[:, None]
     n = lengths[:, None]
-    if augment:
+    if augment is True:
         gains = signal.new_tensor([10 ** (random.uniform(-3, 3) / 20) for _ in rows])[:, None]
         noise = signal.new_tensor([random.uniform(0, 0.025) for _ in rows])[:, None]
         noise = noise * (signal.square().sum(dim=1, keepdim=True) / n).sqrt()
@@ -163,7 +199,8 @@ def forward_batch(torch, model, rows, device, amp, criterion, *, augment=False, 
     loss = criterion(log_probs.transpose(0, 1),
                      torch.tensor([label for target in ids for label in target], device=device),
                      frames, list(map(len, ids)))
-    losses = training_losses(loss, boundary_logits, rows, frames, [audio.numel() / RATE for audio in audios])
+    losses = training_losses(loss, boundary_logits, rows, frames, [audio.numel() / RATE for audio in audios],
+                             mora_weight=mora_weight)
     if greedy:
         paths = log_probs.argmax(dim=-1).tolist()
         return losses, [[label for i, label in enumerate(path[:count])
@@ -206,12 +243,14 @@ def optimizer_step(torch, model, batch, device, amp, criterion, optimizer, scale
     # Long clips can overflow FP16 gradients at the starting loss scale.
     # Retry the same accumulation group so a skipped step never drops its data.
     sample_count = sum(map(len, batch))
+    augment = "online" if args.augment else args.data_aug
     for use_amp in ([True, True, True, False] if amp else [False]):
         optimizer.zero_grad(set_to_none=True)
         finite_loss = True
         batch_loss, batch_ctc = 0.0, 0.0
         for rows in batch:
-            losses = forward_batch(torch, model, rows, device, use_amp, criterion, augment=args.data_aug)
+            losses = forward_batch(torch, model, rows, device, use_amp, criterion, augment=augment,
+                                   mora_weight=args.mora_boundary_weight)
             loss = losses.total(args.boundary_weights)
             weighted = loss * (len(rows) / sample_count)
             scaled_loss = scaler.scale(weighted) if use_amp else weighted
@@ -271,7 +310,9 @@ def train(args, torch, bundle):
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay, foreach=False)
     scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=128.0)
     criterion = torch.nn.CTCLoss(blank=0, zero_infinity=True)
-    first_rows = balanced_epoch(train_rows, random.Random(args.seed + 1)) if args.balance_lang else train_rows
+    balance = args.balance_lang or args.balanced_lang_sampling
+    first_rows = (balanced_epoch(train_rows, random.Random(args.seed + 1), equal=args.balanced_lang_sampling)
+                  if balance else train_rows)
     total_steps = args.epochs * math.ceil(
         len(microbatches(first_rows, args.batch_size, max_seconds=args.batch_seconds)) / args.grad_accum)
     warmup = min(args.warmup_steps, total_steps // 5)
@@ -283,8 +324,9 @@ def train(args, torch, bundle):
     for epoch in range(1, args.epochs + 1):
         epoch_start = time.perf_counter()
         train_loss, train_ctc = 0.0, 0.0
-        if args.balance_lang:
-            epoch_rows = balanced_epoch(train_rows, random.Random(args.seed + epoch))
+        if balance:
+            epoch_rows = balanced_epoch(train_rows, random.Random(args.seed + epoch),
+                                        equal=args.balanced_lang_sampling)
             print(f"epoch={epoch} train_language_counts={dict(Counter(r['lang'] for r in epoch_rows))}", flush=True)
         else:
             random.shuffle(train_rows)
@@ -319,7 +361,8 @@ def train(args, torch, bundle):
         val_boundary, val_boundary_frames = 0.0, 0
         with torch.no_grad():
             for rows in val_batches:
-                losses, predictions = forward_batch(torch, model, rows, device, amp, criterion, greedy=True)
+                losses, predictions = forward_batch(torch, model, rows, device, amp, criterion, greedy=True,
+                                                    mora_weight=args.mora_boundary_weight)
                 val_loss += losses.ctc.item() * len(rows)
                 if losses.supervised_frames:
                     val_boundary += losses.boundary.sum().item() * losses.supervised_frames
@@ -451,12 +494,19 @@ def main(argv=None):
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
-    parser.add_argument("--balance-lang", action="store_true")
+    sampler = parser.add_mutually_exclusive_group()
+    sampler.add_argument("--balance-lang", action="store_true", help="legacy square-root language sampling")
+    sampler.add_argument("--balanced-lang-sampling", action="store_true",
+                         help="near-equal language quotas with at most five copies per sample each epoch")
     parser.add_argument("--early-stop-patience", type=int, default=3, help="0 关闭早停")
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fp16", action="store_true")
-    parser.add_argument("--data-aug", action="store_true")
+    degradation = parser.add_mutually_exclusive_group()
+    degradation.add_argument("--data-aug", action="store_true", help="legacy gain and low-level white noise")
+    degradation.add_argument("--augment", action="store_true", help="online time-preserving acoustic degradation")
+    parser.add_argument("--mora-boundary-weight", type=float, default=0.0,
+                        help="weight for auxiliary PJS mora onset/offset supervision; 0 disables it")
     parser.add_argument("--init-ckpt", type=Path, help="从 MMS_FA 微调权重初始化")
     parser.add_argument("--enable-boundary-head", action="store_true")
     parser.add_argument("--w-act", type=float, default=0.5, help="发声 BCE 权重")
@@ -473,6 +523,10 @@ def main(argv=None):
         parser.error("invalid optimizer settings")
     if not all(math.isfinite(w) and w >= 0 for w in args.boundary_weights):
         parser.error("boundary loss weights must be finite and nonnegative")
+    if not 0 <= args.mora_boundary_weight <= 1:
+        parser.error("--mora-boundary-weight must be in [0, 1]")
+    if args.mora_boundary_weight and not args.enable_boundary_head:
+        parser.error("--mora-boundary-weight requires --enable-boundary-head")
     if args.init_ckpt is not None and not args.init_ckpt.is_file():
         parser.error(f"initial checkpoint does not exist: {args.init_ckpt}")
     if args.smoke_tiny and not args.smoke_test:

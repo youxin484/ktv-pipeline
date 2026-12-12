@@ -23,6 +23,7 @@ __pycache__/
 output/
 training/data/
 training/data_v2/
+training/data_v35/
 training/raw_datasets/
 training/runs/
 training/eval_report*.md

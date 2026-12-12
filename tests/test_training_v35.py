@@ -1,0 +1,213 @@
+"""Regression coverage for the isolated v3.5 training and evaluation paths."""
+
+from argparse import Namespace
+from collections import Counter
+from pathlib import Path
+import random
+
+import numpy as np
+import pytest
+import torch
+
+import ja_ctc
+from training import eval_benchmark as benchmark
+from training import export_dataset as exporter
+from training import train_mms_ctc as trainer
+from training.acoustic_augmentation import augment_waveform, reflected
+from training.common import write_manifest, write_pcm
+from training.model_v3 import DualHeadMMSFA
+
+
+LAB = """0 1000000 SP
+1000000 1500000 k
+1500000 2800000 a
+2800000 3500000 cl
+3500000 4200000 ch
+4200000 6600000 u
+6600000 7300000 N
+7300000 9000000 o
+9000000 11000000 AP
+"""
+
+
+def test_pjs_manual_override_and_mora_export(tmp_path, monkeypatch):
+    root = tmp_path / "PJS_corpus_ver1.1"
+    first = root / "pjs001"
+    second = root / "pjs002"
+    for song, pcm in ((first, 10), (second, 20)):
+        song.mkdir(parents=True)
+        write_pcm(song / f"{song.name}_song.wav", np.full(19200, pcm))
+        write_pcm(song / f"{song.name}_speech.wav", np.full(19200, pcm))
+        (song / f"{song.name}.lab").write_text(LAB.replace(" k\n", " t\n"), encoding="utf8")
+    manual = tmp_path / "pjs-manual-labels"
+    for version, labels in (("v1", LAB.replace(" k\n", " m\n")), ("v2", LAB)):
+        directory = manual / version
+        directory.mkdir(parents=True)
+        (directory / "pjs001_song.lab").write_text(labels, encoding="utf8")
+
+    clips = list(exporter.from_pjs(root))
+    assert [(c.song_id, c.text) for c in clips] == [("pjs:pjs001", "かっちゅんお"), ("pjs:pjs002", "たっちゅんお")]
+    assert clips[0].morae[2] == exporter.Interval(0.35, 0.66, "ちゅ")
+    assert all(clip.audio.name.endswith("_song.wav") for clip in clips)
+    monkeypatch.setattr(exporter, "decode_audio", lambda ff, wav: np.full(19200, 42, dtype=np.int16))
+    _, _, bundle = ja_ctc.load_backend()
+    train, val = exporter.export_clips(clips, tmp_path / "out", bundle.get_dict(star=None), None)
+    assert {row["song_id"] for row in train}.isdisjoint(row["song_id"] for row in val)
+    assert all(row["tokens"] and not row["truth"]["words"] for row in train + val)
+    for row in train + val:
+        mora = row["truth"]["morae"][2]
+        assert (mora["text"], mora["char_start"], mora["char_end"]) == ("ちゅ", 2, 4)
+
+
+
+def test_pjs_export_drops_only_a_mora_that_extends_past_the_wav(tmp_path, monkeypatch):
+    candidates = []
+    for name, end in (("early", 0.95), ("late", 1.05)):
+        morae = (exporter.Interval(0.1, 0.65, "か"), exporter.Interval(0.65, end, "な"))
+        candidates.append(exporter.Clip(tmp_path / f"{name}.wav", "かな", "ja", name, "pjs",
+                                        end=end + 0.15, truth=exporter.Interval(0.1, end, "かな"),
+                                        morae=morae))
+    monkeypatch.setattr(exporter, "decode_audio", lambda ff, path: np.ones(16000, dtype=np.int16))
+    _, _, bundle = ja_ctc.load_backend()
+    train, val = exporter.export_clips(candidates, tmp_path / "export", bundle.get_dict(star=None), None)
+    rows = {row["song_id"]: row for row in train + val}
+    assert rows["early"]["text"] == "かな"
+    assert rows["late"]["text"] == "か"
+    assert rows["late"]["truth"]["line"]["end_s"] == 0.65
+    assert len(rows["late"]["truth"]["morae"]) == 1
+
+def test_merge_keeps_benchmark_untouched_and_checks_waveforms(tmp_path):
+    source = tmp_path / "original"
+    out = tmp_path / "new"
+    source.mkdir()
+    out.mkdir()
+    truth = {"line": {"start_s": 0.1, "end_s": 0.4, "text": "a"}}
+    rows = []
+    for i, lang in enumerate(("en", "ja", "zh") * 2):
+        piano = f"{i}.wav"
+        write_pcm(source / piano, np.full(8000, i))
+        rows.append({"audio_path": piano, "lang": lang, "song_id": f"base-{i}", "truth": truth})
+    locked = {"audio_path": "hold.wav", "lang": "ja", "song_id": "benchmark", "truth": truth}
+    write_pcm(source / "hold.wav", np.full(8000, 9))
+    base = source / "train.jsonl"
+    benchmark_path = source / "val.jsonl"
+    write_manifest(base, rows)
+    write_manifest(benchmark_path, [locked])
+    before = benchmark_path.read_bytes()
+
+    with pytest.raises(ValueError, match="new directory"):
+        exporter.protected_split_inputs(base, benchmark_path, source, 0.2, 42)
+    partitions = exporter.protected_split_inputs(base, benchmark_path, out, 0.2, 42)
+    write_pcm(out / "pjs.wav", np.full(8000, 9))
+    pjs = {"audio_path": "pjs.wav", "lang": "ja", "song_id": "pjs:new", "truth": truth}
+    with pytest.raises(ValueError, match="waveform.*protected benchmark"):
+        exporter.merge_pjs_split([pjs], [], partitions, out)
+    assert not (out / "train.jsonl").exists()
+    write_pcm(out / "pjs.wav", np.full(8000, 99))
+    write_pcm(out / "other.wav", np.full(8000, 98))
+    train, val = exporter.merge_pjs_split([pjs], [{**pjs, "audio_path": "other.wav", "song_id": "pjs:other"}], partitions, out)
+    assert not {row["song_id"] for row in train} & {row["song_id"] for row in val}
+    assert not any(row["song_id"] == "benchmark" for row in train + val)
+    assert benchmark_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("sizes", "expected"), [
+    ((24, 14, 12), {"en": 17, "ja": 17, "zh": 16}),
+    ((90, 7, 3), {"en": 50, "ja": 35, "zh": 15}),
+])
+def test_equal_sampler_preserves_epoch_size_and_caps_repeats(sizes, expected):
+    rows = [{"lang": lang, "index": i} for lang, size in zip(("en", "ja", "zh"), sizes)
+            for i in range(size)]
+    seed = random.Random(42)
+    drawn = trainer.balanced_epoch(rows, seed, equal=True)
+    assert len(drawn) == len(rows)
+    assert Counter(row["lang"] for row in drawn) == expected
+    assert max(Counter((row["lang"], row["index"]) for row in drawn).values()) <= 5
+    assert drawn == trainer.balanced_epoch(rows, random.Random(42), equal=True)
+
+
+@pytest.mark.parametrize("stress", [False, True])
+@pytest.mark.parametrize("amplitude", [0.0, 0.3])
+def test_augmentation_is_finite_deterministic_and_preserves_length(stress, amplitude):
+    audio = amplitude * torch.sin(torch.arange(9231) * 0.17)
+
+    def transform():
+        return augment_waveform(audio, rng=random.Random(31),
+                                generator=torch.Generator().manual_seed(31), stress=stress)
+
+    result = transform()
+    assert torch.equal(result, transform())
+    assert result.shape == audio.shape and result.isfinite().all()
+    if amplitude:
+        assert not torch.equal(result, audio)
+    else:
+        assert not result.any()
+
+
+def test_reflections_keep_the_original_onset_without_wrap():
+    audio = torch.zeros(16)
+    audio[9] = 1.0
+    signal = reflected(audio, [(2, 0.4), (10, 1.0)])
+    assert signal.nonzero().flatten().tolist() == [9, 11]
+    assert signal[9] == 1.0 and len(signal) == len(audio)
+
+
+def test_mora_supervision_remains_auxiliary_and_uses_original_timestamps():
+    logits = torch.zeros(1, 25, 3, requires_grad=True)
+    row = {"truth": {"words": [], "morae": [{"text": "っ", "start_s": 0.12, "end_s": 0.26}]}}
+    clean = trainer.training_losses(torch.tensor(0.0), logits, [row], [25], [0.5])
+    assert clean.supervised_frames == 0
+    weighted = trainer.training_losses(torch.tensor(0.0), logits, [row], [25], [0.5], mora_weight=0.25)
+    full = trainer.training_losses(torch.tensor(0.0), logits, [row], [25], [0.5], mora_weight=1.0)
+    assert weighted.supervised_frames == 25
+    torch.testing.assert_close(weighted.boundary, full.boundary * torch.tensor([1, 0.25, 0.25]))
+    weighted.total((0.5, 1, 1)).backward()
+    assert logits.grad.isfinite().all() and logits.grad.abs().sum() > 0
+
+
+def test_hot_start_preserves_v3_boundary_head_and_optimizer_uses_it(tmp_path):
+    _, _, bundle = ja_ctc.load_backend()
+    tiny = trainer.TinyBundle(bundle)
+    existing = DualHeadMMSFA(tiny.get_model(with_star=False))
+    with torch.no_grad():
+        existing.boundary_head.bias.copy_(torch.tensor([0.2, 0.4, 0.6]))
+    checkpoint = tmp_path / "song-mms-v3.pt"
+    trainer.save_checkpoint(torch, existing, checkpoint, bundle.get_dict(star=None),
+                            Namespace(), 2, {})
+    loaded = ja_ctc.load_aligner_model(torch, tiny, checkpoint, enable_boundary_head=True)
+    torch.testing.assert_close(loaded.boundary_head.bias, existing.boundary_head.bias)
+    assert loaded.boundary_head.bias in set(trainer.configure_model(loaded, 1))
+
+
+def test_stress_benchmark_reuses_identical_degradation_and_reports_separately(tmp_path, monkeypatch):
+    torch_module, torchaudio, bundle = ja_ctc.load_backend()
+    waveform = tmp_path / "clip.wav"
+    pcm = np.round(9000 * np.sin(np.arange(8000) * 0.15)).astype(np.int16)
+    write_pcm(waveform, pcm)
+    label = {"text": "hi", "start_s": 0.1, "end_s": 0.3}
+    inputs = [{"audio_path": waveform, "text": "hi", "lang": "en",
+               "truth": {"line": label, "words": [label]}}]
+    seen = []
+    vocab = bundle.get_dict(star=None)
+
+    def predictor(*args, **kwargs):
+        def predict(audio):
+            seen.append(audio.clone())
+            emission = torch.full((1, 25, len(vocab)), -20.0)
+            emission[0, :, 0] = 0
+            emission[0, 5, vocab["h"]] = 4
+            emission[0, 6, vocab["i"]] = 4
+            return emission
+        predict.close = lambda: None
+        return predict
+
+    monkeypatch.setattr(ja_ctc, "emission_predictor", predictor)
+    args = (inputs, torch_module, torchaudio, bundle)
+    clean = benchmark.evaluate_reference(*args, None, "cpu")
+    first = benchmark.evaluate_reference(*args, None, "cpu", stress_seed=42)
+    second = benchmark.evaluate_reference(*args, Path("dummy.pt"), "cpu", stress_seed=42)
+    assert first == second and clean[1] == first[1]
+    assert torch.equal(seen[1], seen[2]) and not torch.equal(seen[0], seen[1])
+    text = benchmark.build_report({"v3": clean}, {}, Path("dummy.pt"),
+                                  stressed={"v3": first}, stress_seed=42)
+    assert "真值边界" in text and "鲁棒性压力评测" in text
