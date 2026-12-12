@@ -57,6 +57,7 @@ def test_collapsed_run_uses_the_voiced_gap_and_stops_at_instrumental_break():
     assert second["end"] < following["start"]
     for row in rows[:2]:
         assert row["end"] - row["start"] >= minimum_cue_duration(row, "en")
+        assert all(row["start"] <= a <= b <= row["end"] for a, b in row["chars"])
     assert ktv.smooth_low_confidence_sweeps(rows, evidence, language="en") == 2
 
 
@@ -150,3 +151,36 @@ def test_dry_sustained_vowel_outlasts_a_premature_boundary_peak():
     assert ctc.preserve_dry_sustain((0.0, 1.5), 1.6, 3.5, rms, 0, 0.02, 0.25) == pytest.approx(3.1)
     assert ctc.preserve_dry_sustain((0.0, 1.5), 1.6, 2.5, rms, 0, 0.02, 0.25) == pytest.approx(2.5)
     assert ctc.preserve_dry_sustain((0.0, 0.7), 0.8, 3.5, rms, 0, 0.02, 0.25) == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("overrun", [0.010, 0.020, 0.050])
+def test_sweep_edges_project_frame_drift_without_moving_line_or_pauses(overrun):
+    row = cue("甲乙，丙丁", 1.0, 2.0, confidence=0.9)
+    row["chars"] = [(0.99, 1.25), (1.24, 1.45), None, (1.6, 1.8), (1.8, 2.0 + overrun)]
+    with pytest.raises(ktv.KtvError, match="INV-1"):
+        ktv.audit_timeline([row], 3)
+    ktv.repair_sweep_edges([row], acoustic_repair=False)
+    assert (row["start"], row["end"]) == (1.0, 2.0)
+    assert row["chars"] == [(1.0, 1.25), (1.25, 1.45), None, (1.6, 1.8), (1.8, 2.0)]
+    assert ktv.audit_timeline([row], 3) == []
+
+
+def test_overlap_cut_does_not_backdate_last_glyph_into_previous_glyph():
+    row = cue("甲乙丙", 1.0, 2.05)
+    row["chars"] = [(1.0, 1.5), (1.5, 2.01), (2.01, 2.05)]
+    following = cue("丁", 2.02, 3.0)
+    ktv.enforce_no_overlap([row, following])
+    assert row["end"] == 2.0
+    assert row["chars"][-2:] == [(1.5, 2.0), (2.0, 2.0)]
+    assert ktv.audit_timeline([row, following], 3) == []
+
+
+def test_shift_projects_to_cue_and_media_bounds_once_and_keeps_invalid_data_detectable():
+    row = cue("甲乙", 1.0, 2.0)
+    row["chars"] = [(0.99, 1.25), (1.3, 2.05)]
+    ktv.shift_ctc_timeline([row], 0.5, 2.4)
+    assert row["chars"] == [(1.5, 1.75), (1.8, 2.4)]
+    row["chars"][1] = (1.8, float("inf"))
+    ktv.repair_sweep_edges([row], acoustic_repair=False)
+    with pytest.raises(ktv.KtvError, match="INV-1"):
+        ktv.audit_timeline([row], 3)

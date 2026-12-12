@@ -169,6 +169,22 @@ def collapsed(entry, language=""):
     return cue_units(entry, language) >= 3.5 and below_minimum(entry, language)
 
 
+def project_char_spans(entry, *, offset=0.0):
+    """Clip to the accepted cue without filling pauses or moving a clipped tail backwards."""
+    if not entry.get("chars"):
+        return
+    cursor, end = entry["start"], entry["end"]
+    chars = list(entry["chars"])
+    for i, span in enumerate(chars):
+        if span is None or not all(map(math.isfinite, span)):
+            continue  # Preserve silent slots and leave invalid numbers visible to INV-1.
+        a, b = span
+        a = min(end, max(cursor, a + offset))
+        cursor = min(end, max(a, b + offset))
+        chars[i] = (a, cursor)
+    entry["chars"] = chars
+
+
 def weighted_glyph_times(text, start, end, language=""):
     weights = phonetic_unit_weights(text, language)
     total = sum(weights) or 1.0
@@ -238,6 +254,7 @@ def reallocate_collapsed_runs(entries, duration, activity, references, language=
                             end = activity.valley(max(lo, target - 0.15), min(hi, target + 0.15), target)
                             extra = max(0, extra - (end - lo))
                         row.update(start=cursor, end=end, _timeline_reallocated=True)
+                        project_char_spans(row)
                         cursor = end + silence
                         changed += 1
         first = last + 1

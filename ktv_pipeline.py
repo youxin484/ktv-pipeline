@@ -41,7 +41,7 @@ from pathlib import Path
 
 from ktv_timing import (
     VocalActivityProfile, ass_silent_indices, ass_unvoiced, collapsed,
-    cue_units, minimum_cue_duration, phonetic_unit_weights, weighted_glyph_times,
+    cue_units, minimum_cue_duration, phonetic_unit_weights, project_char_spans, weighted_glyph_times,
 )
 
 def to_kana_flat(text: str) -> str:
@@ -1015,10 +1015,7 @@ def postprocess_entries(entries, offset=0.0):
         if e.get("_ctc_timed"):
             # The CTC path already orders every lyric token across the song.
             e["start"], e["end"] = a, max(a, b)
-            e["chars"] = [
-                (max(a, pair[0] + offset), max(a, pair[1] + offset)) if pair is not None else None
-                for pair in e["chars"]
-            ]
+            project_char_spans(e, offset=offset)
             continue
         if b < a + 0.05:
             b = a + 0.05
@@ -1067,8 +1064,7 @@ def shift_ctc_timeline(entries, offset, duration):
         if end <= start and (entry["end"] + offset <= 0 or entry["start"] + offset >= duration):
             continue
         entry["start"], entry["end"] = start, end
-        entry["chars"] = [None if span is None else (clip(span[0]), clip(span[1]))
-                          for span in entry["chars"]]
+        project_char_spans(entry, offset=offset)
         shifted.append(entry)
     return shifted
 
@@ -1125,25 +1121,12 @@ def enforce_no_overlap(entries):
         keep = new_b - a
         if keep >= 0.05 and (orig <= 0.0 or keep >= 0.6 * orig):
             cur["end"] = new_b
-            chars = cur.get("chars") or []
-            if chars:
-                fixed = []
-                for span in chars:
-                    if span is None:
-                        fixed.append(None)
-                        continue
-                    s, t = span
-                    s2, t2 = float(s), float(t)
-                    if s2 >= new_b:
-                        s2 = max(a, new_b - 0.02)
-                    fixed.append((s2, min(t2, new_b)))
-                cur["chars"] = fixed
+            project_char_spans(cur)
         else:
             shift = b + 0.02 - c
             nxt["start"] = c + shift
             nxt["end"] = float(nxt["end"]) + shift
-            nxt["chars"] = [None if span is None else (float(span[0]) + shift, float(span[1]) + shift)
-                            for span in (nxt.get("chars") or [])]
+            project_char_spans(nxt, offset=shift)
     return entries
 
 
@@ -1462,6 +1445,7 @@ def trim_to_vocal_activity(entries, wav_path, *, ratio=0.12, floor=0.006,
             chars = clipped
         if chars:
             e["chars"] = chars
+            project_char_spans(e)
         if abs(new_start - old_start) > 0.03 or new_end < old_end - 0.10:
             log("[人声裁剪]「%s」%.2f–%.2fs → %.2f–%.2fs" %
                 ((e.get("text") or "")[:14], old_start, old_end, e["start"], e["end"]))
@@ -1516,6 +1500,7 @@ def smooth_short_char_spans(entries, *, threshold=0.03, minimum=0.06):
                     chars[idx] = (cursor, cursor + dur)
                     cursor += dur
         entry["chars"] = chars
+        project_char_spans(entry)
     return entries
 
 
@@ -1640,23 +1625,11 @@ def trim_tail_silence(entries, wav_path, ratio=0.12, hop=0.02, min_gap=0.25):
         if cut < min_gap or new_end <= a + 0.3 or new_end >= b:
             continue
         chars = e.get("chars") or []
-        new_chars = []
-        silent = ass_silent_indices(e["text"])
-        for i, item in enumerate(chars):
-            if item is None or i in silent:
-                new_chars.append(None)
-                continue
-            s0, t0 = float(item[0]), float(item[1])
-            if e.get("_ctc_timed"):
-                new_chars.append((min(s0, new_end), min(t0, new_end)))
-                continue
-            if s0 >= new_end:
-                new_chars.append((max(a, new_end - 0.02), new_end))
-            else:
-                new_chars.append((s0, min(t0, new_end)))
-        if new_chars:
-            e["chars"] = new_chars
         e["end"] = new_end
+        if chars:
+            silent = ass_silent_indices(e["text"])
+            e["chars"] = [None if i in silent else span for i, span in enumerate(chars)]
+            project_char_spans(e)
     return entries
 
 
@@ -2570,6 +2543,7 @@ def repair_sweep_edges(entries, *, acoustic_repair=True):
         if acoustic_repair and not entry.get("_boundary_refined"):
             entry["start"] = tighten_first_voiced_glyph(text, chars, entry["start"])
         entry["end"] = voiced_tail_end(text, chars, entry["start"], entry["end"])
+        project_char_spans(entry)
     return entries
 
 
