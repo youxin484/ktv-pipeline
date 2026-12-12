@@ -28,6 +28,7 @@ if str(HERE) not in sys.path:
 import ktv_pipeline as kp  # noqa: E402
 
 DEFAULT_CACHE = HERE / ".ktv_cache" / "downloads"
+OFFLINE_PICK_CACHE_VERSION = "v2"
 MAX_API_CALLS = 2
 
 
@@ -68,13 +69,15 @@ def safe_dir_name(text: str, limit: int = 40) -> str:
     return f"{prefix}_{digest}"
 
 
-def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0):
-    """Match the persisted song identity and the requested resolution cap."""
+def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0, pick_version: str = ""):
+    """Match the persisted song identity, picker cache version, and resolution cap."""
     for video in sorted(cache_dir.rglob("*.mp4"), key=lambda p: -p.stat().st_size):
         side = video.with_name(video.name + ".source.json")
         try:
             data = json.loads(side.read_text(encoding="utf-8"))
             if not kp.cache_matches_song(data, hint):
+                continue
+            if pick_version and data.get("pick_version") != pick_version:
                 continue
             if max_height and not 0 < int(data.get("height") or 0) <= max_height:
                 continue
@@ -95,7 +98,9 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
             raise kp.fail("--video 指定的文件不存在：%s" % v)
         return v, args.source or "", False
 
-    hit = find_cached_video(Path(args.cache_downloads), song, args.max_height)
+    hit = find_cached_video(
+        Path(args.cache_downloads), song, args.max_height, pick_version=OFFLINE_PICK_CACHE_VERSION,
+    )
     if hit:
         kp.log("[缓存] 命中本地视频，跳过搜索与下载：%s" % hit.name)
         side = hit.with_name(hit.name + ".source.json")
@@ -116,10 +121,10 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
         best, _pick_idx = kp.pick_official_mv(song, cands, budget, args.cache_dir)
         used_pick = True
     else:
-        best = cands[0]
+        best, _pick_idx = kp.pick_offline_mv(song, cands)
         used_pick = False
     kp.log("[选片] %s（%s｜%s）" % (best["title"][:60], best["channel"][:20], kp.fmt_mmss(best.get("duration") or 0)))
-    dest = Path(args.cache_downloads)
+    dest = Path(args.cache_downloads) / OFFLINE_PICK_CACHE_VERSION
     dest.mkdir(parents=True, exist_ok=True)
     video = kp.download_mv(best, dest, args.proxy, args.cookies_from_browser,
                            getattr(args, "max_height", 1080))
@@ -129,8 +134,9 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
                              "-show_entries", "stream=height", "-of", "csv=p=0", str(video)],
                             echo=False).stdout.strip()
         kp.write_song_cache(Path(str(video) + ".source.json"), song, {
-            "url": best["url"], "title": best.get("title") or "", "id": best.get("id") or "",
-            "height": int(height),
+            "url": best["url"], "title": best.get("title") or "",
+            "channel": best.get("channel") or "", "id": best.get("id") or "",
+            "height": int(height), "pick_version": OFFLINE_PICK_CACHE_VERSION,
         })
     except (kp.KtvError, OSError, ValueError) as exc:
         kp.log("视频缓存身份写入失败：%s" % exc, "警告")

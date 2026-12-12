@@ -580,9 +580,116 @@ def search_candidates(song: str, count: int, proxy, cookies):
                 "channel": (obj.get("channel") or obj.get("uploader") or obj.get("channel_id") or "").strip(),
                 "url": url,
                 "view_count": obj.get("view_count") or 0,
+                "description": (obj.get("description") or "").strip(),
+                "channel_is_verified": bool(obj.get("channel_is_verified")),
             }
         )
     return cands
+
+
+# 离线选片（零 Token）通用打分规则：规避剪短版/翻唱/二创/纯伴奏，偏向官方原版/Topic 标准单曲。
+_OFFLINE_STRONG_PENALTY_TERMS = (
+    ("shortened", r"\bshortened(?:\s+version)?\b"),
+    ("short ver", r"\bshort\s+ver(?:sion)?\.?\b"),
+    ("tv size", r"\btv[\s\-_]*(?:size|ver(?:sion)?)\b"),
+    ("cut ver", r"\bcut\s+ver(?:sion)?\b"),
+    ("teaser", r"\bteaser\b"),
+    ("trailer", r"\btrailer\b"),
+    ("preview", r"\bpreview\b"),
+    ("预告", r"预告|預告"),
+    ("试听", r"试听|試聽"),
+    ("片段", r"片段|剪辑|剪輯"),
+    ("cover", r"\bcover\b"),
+    ("翻唱", r"翻唱|歌ってみた|弹唱|彈唱"),
+    ("reaction", r"\breact(?:ion|s\s+to)?\b"),
+    ("nightcore", r"\bnightcore\b"),
+    ("sped up", r"\bsped[\s\-_]*up\b|\bspeed[\s\-_]*up\b"),
+    ("slowed", r"\bslowed\b"),
+    ("1 hour", r"\b(?:1|10|24)\s*hours?\b|\b(?:1|10)hr\b"),
+    ("loop", r"\bloop(?:ed)?\b"),
+    ("karaoke", r"\bkaraoke\b"),
+    ("instrumental", r"\binstrumental\b|\boff[\s\-_]*vocal\b|\bbacking\s+track\b"),
+    ("伴奏", r"伴奏|纯音乐|純音樂|消音|无人声|無人聲"),
+    ("8d", r"\b8d\b"),
+    ("remix", r"\bremix\b|\bmashup\b"),
+    ("acapella", r"\ba\s*cappella\b|\bacapella\b"),
+    ("parody", r"\bparody\b|恶搞|惡搞|鬼畜"),
+    ("tutorial", r"\btutorial\b|\blesson\b|教学|教學"),
+    ("movieclips", r"\bmovieclips\b"),
+)
+
+_OFFLINE_MODERATE_PENALTY_TERMS = (
+    ("lyrics", r"\blyrics?\b|\blyric\s+video\b|\bcolor\s+coded\b|歌词版|歌詞版|字幕版|中字|和訳|가사|해석|번역"),
+    ("live", r"\blive\b|\bconcert\b|\bfancam\b|现场|現場|演唱会|演唱會|直拍"),
+)
+
+_OFFLINE_OFFICIAL_TITLE_RE = re.compile(
+    r"\bofficial\s+(?:(?:4k|hd)\s+)?(?:music\s+video|video|mv|audio)\b|官方\s*mv|官方版|官方完整版|完整版",
+    re.I,
+)
+
+
+def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
+    """Zero-token heuristic score for ranking YouTube MV candidates."""
+    title = str(cand.get("title") or "")
+    channel = str(cand.get("channel") or "")
+    desc = str(cand.get("description") or "")
+    title_norm = unicodedata.normalize("NFKC", title)
+    channel_norm = unicodedata.normalize("NFKC", channel)
+    song_norm = unicodedata.normalize("NFKC", song or "")
+    haystack_meta = f"{title_norm} {channel_norm}"
+
+    score = 0.0
+
+    # 1) 非标准版 / 衍生二创强降权（若用户主动搜了该词，则不扣分）
+    for _label, pattern in _OFFLINE_STRONG_PENALTY_TERMS:
+        if re.search(pattern, haystack_meta, flags=re.I) and not re.search(pattern, song_norm, flags=re.I):
+            score -= 55.0
+
+    # 2) 歌词字幕搬运 / 现场版轻度降权（仍优于短版/翻唱/伴奏）
+    for _label, pattern in _OFFLINE_MODERATE_PENALTY_TERMS:
+        if re.search(pattern, title_norm, flags=re.I) and not re.search(pattern, song_norm, flags=re.I):
+            score -= 18.0
+
+    # 3) 官方 MV / 官方音频 / Topic 频道适度加权
+    if _OFFLINE_OFFICIAL_TITLE_RE.search(title_norm):
+        score += 25.0
+    if "provided to youtube" in desc.lower() or channel_norm.lower().endswith(" - topic"):
+        score += 22.0
+    if cand.get("channel_is_verified") or re.search(r"\b(?:vevo|official)\b", channel_norm, flags=re.I):
+        score += 6.0
+
+    # 4) 合理单曲时长加权（约 90s-480s）
+    dur = cand.get("duration")
+    if isinstance(dur, (int, float)) and dur > 0:
+        if 90.0 <= float(dur) <= 480.0:
+            score += 12.0
+        elif 60.0 <= float(dur) < 90.0 or 480.0 < float(dur) <= 600.0:
+            score += 5.0
+        else:
+            score -= 20.0
+
+    # 5) 歌名关键词命中度与 YouTube 原始排序温和保序
+    query_tokens = [t for t in re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", song_norm.casefold()) if t]
+    if query_tokens:
+        target_cf = haystack_meta.casefold()
+        matched = sum(1 for tok in query_tokens if tok in target_cf)
+        score += 8.0 * (matched / len(query_tokens))
+    score += max(0.0, 6.0 - 1.2 * max(0, int(rank)))
+    return round(score, 3)
+
+
+def pick_offline_mv(song: str, cands):
+    """Pick the best MV candidate without calling any LLM; returns (candidate, 1-based index)."""
+    if not cands:
+        raise fail("没有可用的视频候选。")
+    scored = [(score_mv_candidate(cand, song=song, rank=i), -i, i, cand) for i, cand in enumerate(cands)]
+    best_score, _, best_idx, best = max(scored)
+    log(
+        "[离线选片] 选中第 %d/%d 条（评分 %.1f）：%s（%s｜%s）"
+        % (best_idx + 1, len(cands), best_score, best["title"][:60], best["channel"][:20], fmt_mmss(best.get("duration") or 0))
+    )
+    return best, best_idx + 1
 
 
 def filter_candidates(cands, min_dur: float, max_dur: float):
@@ -598,8 +705,8 @@ def filter_candidates(cands, min_dur: float, max_dur: float):
 
 def pick_official_mv(song, cands, budget, cache_dir):
     if not deepseek_key_available():
-        log("[提示] 未配置 DEEPSEEK_API_KEY，模型选片不可用；暂用搜索结果第 1 条，请复核。")
-        return cands[0], 1
+        log("[提示] 未配置 DEEPSEEK_API_KEY，模型选片不可用；改用离线规则打分选片。")
+        return pick_offline_mv(song, cands)
     rows = []
     for i, c in enumerate(cands, 1):
         rows.append(
@@ -620,8 +727,8 @@ def pick_official_mv(song, cands, budget, cache_dir):
             temperature=0.0,
         )
     except KtvError as exc:
-        log("[提示] DeepSeek 选片调用失败；暂用搜索结果第 1 条，请复核。原因：%s" % exc)
-        return cands[0], 1
+        log("[提示] DeepSeek 选片调用失败；改用离线规则打分选片。原因：%s" % exc)
+        return pick_offline_mv(song, cands)
     m = re.search(r"\d+", text)
     if not m:
         raise fail("模型没有返回合法编号（原文：%r）。请重试，或用 --video 指定本地文件。" % text[:80])
@@ -2077,11 +2184,7 @@ def _lrc_request(endpoint, timeout):
         return None
 
 
-def _lrc_candidates(song: str, timeout: int = 20):
-    """Keep catalog timestamps separately from the lyrics displayed on screen."""
-    import urllib.parse
-
-    data = _lrc_request("search?q=" + urllib.parse.quote(song), timeout)
+def _parse_lrc_items(data):
     out = []
     for item in data or []:
         synced = parse_lrc_rows(item.get("syncedLyrics"))
@@ -2090,6 +2193,29 @@ def _lrc_candidates(song: str, timeout: int = 20):
             out.append({"id": item.get("id"), "duration": item.get("duration"), "trackName": item.get("trackName"),
                         "artistName": item.get("artistName"), "rows": rows, "synced_rows": synced})
     return out
+
+
+def _lrc_candidates(song: str, timeout: int = 20):
+    """Keep catalog timestamps separately from the lyrics displayed on screen."""
+    import urllib.parse
+
+    data = _lrc_request("search?q=" + urllib.parse.quote(song), timeout)
+    return _parse_lrc_items(data)
+
+
+def _lrc_candidates_by_artist_track(track_name: str, artist_name: str, timeout: int = 20):
+    """Query LRCLIB structured endpoint with explicit track_name and artist_name."""
+    import urllib.parse
+
+    params = {}
+    if track_name:
+        params["track_name"] = track_name
+    if artist_name:
+        params["artist_name"] = artist_name
+    if not params:
+        return []
+    data = _lrc_request("search?" + urllib.parse.urlencode(params), timeout)
+    return _parse_lrc_items(data)
 
 
 def _norm_song(text) -> str:
@@ -2121,7 +2247,115 @@ def drop_lrc_title_credit(lines, song):
     return lines
 
 
+_TITLE_NOISE_SUFFIX_RE = re.compile(
+    r"(?:\s*[-–—|｜/]\s*|\s+)(?:official\s+(?:(?:4k|hd)\s+)?(?:music\s+video|video|mv|audio|lyric\s+video)"
+    r"|shortened\s+version|short\s+ver(?:sion)?\.?|lyric\s+video|lyrics|music\s+video|mv|4k|hd|官方\s*mv|官方版|完整版)\s*$",
+    re.I,
+)
+
+_NON_ARTIST_CHANNEL_RE = re.compile(
+    r"\b(?:lyrics?|lyriclandia|karaoke|nightcore|movieclips|music\s+video|vevo\s+music|subtitles?)\b|字幕|翻译|翻譯|搬运|搬運|歌词|歌詞",
+    re.I,
+)
+
+
+def _strip_title_noise(text: str) -> str:
+    cleaned = clean_lrc_query(text)
+    while cleaned:
+        updated = _TITLE_NOISE_SUFFIX_RE.sub("", cleaned).strip(" -–—|｜/")
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _clean_channel_artist(channel: str) -> str:
+    text = unicodedata.normalize("NFKC", str(channel or "")).strip()
+    if not text or _NON_ARTIST_CHANNEL_RE.search(text):
+        return ""
+    text = re.sub(r"\s*[-–—]\s*topic\s*$", "", text, flags=re.I)
+    text = re.sub(r"\s+official(?:\s+youtube)?(?:\s+channel)?\s*$", "", text, flags=re.I)
+    return " ".join(text.strip(" -–—|｜").split())
+
+
+def parse_artist_track_from_title(video_title: str, song: str = "", channel: str = "") -> tuple[str, str]:
+    """Extract (artist, track) from a downloaded video's original title or channel."""
+    raw = unicodedata.normalize("NFKC", str(video_title or "")).strip()
+    song_clean = _strip_title_noise(song)
+    song_key = _norm_song(song_clean)
+
+    # 先砍掉末尾管道符后的附加信息（例如 "... | Official Video"）
+    main_title = re.split(r"\s+[|｜]\s+", raw, maxsplit=1)[0].strip()
+
+    # 1) 常见 "Artist - Title (...)" 或 "Title - Artist (...)"
+    halves = re.split(r"\s+[-–—]\s+", main_title, maxsplit=1)
+    if len(halves) == 2:
+        left = _strip_title_noise(halves[0])
+        right = _strip_title_noise(halves[1])
+        if left and right:
+            left_key, right_key = _norm_song(left), _norm_song(right)
+            if song_key:
+                right_match = bool(right_key) and (song_key in right_key or right_key in song_key)
+                left_match = bool(left_key) and (song_key in left_key or left_key in song_key)
+                if left_match and not right_match:
+                    return right, left
+            return left, right
+
+    # 2) 中日文 MV 常见的 "歌手【歌名】Official MV" / "歌手「歌名」"
+    bracket = re.search(r"^(?P<artist>.+?)\s*[【「『《](?P<track>[^】」』》]+)[】」』》]", main_title)
+    if bracket:
+        artist = _strip_title_noise(bracket.group("artist"))
+        track = _strip_title_noise(bracket.group("track"))
+        if artist and track and (not song_key or song_key in _norm_song(track) or _norm_song(track) in song_key):
+            return artist, track
+
+    # 3) Topic / 官方单曲标题不含 " - "（例如 title="Thriller (2003 Edit)", channel="Michael Jackson"）
+    artist_from_channel = _clean_channel_artist(channel)
+    track_from_title = _strip_title_noise(main_title) or song_clean
+    if artist_from_channel and track_from_title and _norm_song(artist_from_channel) != _norm_song(track_from_title):
+        return artist_from_channel, track_from_title
+
+    return "", ""
+
+
+def parse_explicit_artist_track(song: str) -> tuple[str, str]:
+    """Parse explicit user-specified 'Artist - Track', 'Artist / Track', or 'Artist《Track》'."""
+    raw = unicodedata.normalize("NFKC", str(song or "")).strip()
+    if not raw or re.match(r"^https?:", raw, flags=re.I):
+        return "", ""
+
+    # 1) 歌手《歌名》 / 歌手【歌名】 / 歌手「歌名」 / 歌手『歌名』
+    bracket = re.match(r"^(?P<artist>.+?)\s*[《【「『](?P<track>[^》】」』]+)[》】」』](?:\s*.*)$", raw)
+    if bracket:
+        artist = _strip_title_noise(bracket.group("artist"))
+        track = _strip_title_noise(bracket.group("track"))
+        if artist and track:
+            return artist, track
+
+    # 2) 歌手 - 歌名（要求两侧留白，避免拆碎 Jay-Z / A-ha 等连字符词）
+    dash_parts = re.split(r"\s+[-–—]\s+", raw, maxsplit=1)
+    if len(dash_parts) == 2:
+        artist = _strip_title_noise(dash_parts[0])
+        track = _strip_title_noise(dash_parts[1])
+        if artist and track:
+            return artist, track
+
+    # 3) 歌手 / 歌名（排除本地路径或含扩展名字符串）
+    if "\\" not in raw and not re.search(r"\.[a-z0-9]{2,4}$", raw, flags=re.I):
+        slash_parts = re.split(r"\s*[/／]\s*", raw, maxsplit=1)
+        if len(slash_parts) == 2:
+            artist = _strip_title_noise(slash_parts[0])
+            track = _strip_title_noise(slash_parts[1])
+            if artist and track:
+                return artist, track
+
+    return "", ""
+
+
 def lrc_queries(song, video_title=""):
+    exp_artist, exp_track = parse_explicit_artist_track(song)
+    if exp_artist and exp_track:
+        return f"{exp_track} {exp_artist}", [exp_track]
     clean = clean_lrc_query(song)
     for source in (video_title, song):
         halves = re.split(r"\s+[-–—]\s+", unicodedata.normalize("NFKC", source), maxsplit=1)
@@ -2282,7 +2516,7 @@ def clean_lrc_lines(item, language):
 
 
 def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, language="", asr_words=(),
-                  video_title=""):
+                  video_title="", video_channel=""):
     """Rank lyrics by ordered text, local vocal coverage and singable line lengths."""
     cached, data = cached_lyrics(cache_path, song)
     if cached:
@@ -2304,9 +2538,20 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
     def qualifies(hit):
         return hit[0] >= min_score and (not min_score or hit[3]["overlap"] >= min_score * 0.8)
 
-    primary_hits = ranked(_lrc_candidates(primary)) if primary else []
-    qualified = [hit for hit in primary_hits if qualifies(hit)]
-    best = max(qualified, default=None, key=lambda hit: hit[0])
+    primary_hits = []
+    best = None
+    explicit_artist, explicit_track = parse_explicit_artist_track(song)
+    if explicit_artist and explicit_track:
+        log(f"LRCLIB 显式歌手/歌名精确查询：artist={explicit_artist} | track={explicit_track}", "提示")
+        explicit_hits = ranked(_lrc_candidates_by_artist_track(explicit_track, explicit_artist))
+        primary_hits.extend(explicit_hits)
+        best = max((hit for hit in explicit_hits if qualifies(hit)), default=None, key=lambda hit: hit[0])
+
+    if best is None:
+        fuzzy_hits = ranked(_lrc_candidates(primary)) if primary else []
+        primary_hits.extend(fuzzy_hits)
+        qualified = [hit for hit in fuzzy_hits if qualifies(hit)]
+        best = max(qualified, default=None, key=lambda hit: hit[0])
     if best is None:
         fallbacks = []
         for title in title_queries:
@@ -2315,6 +2560,30 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
                      if _norm_song(clean_lrc_query(item.get("trackName") or "")) == _norm_song(title)]
             fallbacks.extend(hit for hit in ranked(items) if qualifies(hit))
         best = min(fallbacks, default=None, key=lambda hit: (hit[4], -hit[0]))
+    if best is None and (video_title or video_channel):
+        artist, track = parse_artist_track_from_title(video_title, song=song, channel=video_channel)
+        if artist and track:
+            same_as_explicit = (
+                bool(explicit_artist and explicit_track)
+                and _norm_song(artist) == _norm_song(explicit_artist)
+                and _norm_song(track) == _norm_song(explicit_track)
+            )
+            sec_hits = []
+            if not same_as_explicit:
+                log(f"LRCLIB 视频标题二次精确查询：artist={artist} | track={track}", "提示")
+                structured = _lrc_candidates_by_artist_track(track, artist)
+                sec_hits = ranked(structured)
+                sec_qualified = [hit for hit in sec_hits if qualifies(hit)]
+                best = max(sec_qualified, default=None, key=lambda hit: hit[0])
+            if best is None:
+                combined = f"{artist} {track}"
+                tried = {primary, *title_queries}
+                if combined not in tried:
+                    extra_hits = ranked(_lrc_candidates(combined))
+                    sec_hits.extend(extra_hits)
+                    best = max((hit for hit in extra_hits if qualifies(hit)), default=None, key=lambda hit: hit[0])
+            if sec_hits:
+                primary_hits.extend(sec_hits)
     if best is None:
         if primary_hits:
             score, _, _, stats, _ = max(primary_hits, key=lambda hit: hit[0])
@@ -3686,11 +3955,21 @@ def pipeline(args, *, budget=None) -> dict:
             args.video = str(_maybe)
             song = ""
 
+    video_title_hint = ""
+    video_channel_hint = ""
     if args.video:
         video = Path(args.video).expanduser()
         if not video.exists():
             raise fail("找不到本地视频文件：%s" % video)
         song = song or video.stem
+        side = video.with_name(video.name + ".source.json")
+        if side.exists():
+            try:
+                side_data = json.loads(side.read_text(encoding="utf-8"))
+                video_title_hint = str(side_data.get("title") or "").strip()
+                video_channel_hint = str(side_data.get("channel") or "").strip()
+            except (OSError, ValueError, TypeError):
+                pass
         emit("video", "使用本地视频：%s（跳过搜索与下载）" % video.name)
     else:
         if not song:
@@ -3699,12 +3978,14 @@ def pipeline(args, *, budget=None) -> dict:
         cands = filter_candidates(search_candidates(song, args.search_count, args.proxy, args.cookies_from_browser),
                                   args.min_duration, args.max_duration)
         if offline_text:
-            chosen = cands[0]
-            log("[离线] 跳过挑片模型，直接取第一条候选：%s" % chosen["title"])
+            chosen, idx = pick_offline_mv(song, cands)
+            log("[离线] 跳过挑片模型，按规则选第 %d 条：%s" % (idx, chosen["title"]))
         else:
             chosen, idx = pick_official_mv(song, cands, budget, args.cache_dir)
             emit("pick", "模型选中第 %d 条：%s（%s）" % (idx, chosen["title"], chosen["channel"]))
         source_url = source_url or chosen["url"]
+        video_title_hint = str(chosen.get("title") or "").strip()
+        video_channel_hint = str(chosen.get("channel") or "").strip()
         video = download_mv(chosen, Path(args.outdir) / "source", args.proxy, args.cookies_from_browser,
                              getattr(args, "max_height", 1080))
         emit("download", "已下载：%s" % video.name)
@@ -3774,7 +4055,9 @@ def pipeline(args, *, budget=None) -> dict:
             lrc_lines, lrc_meta = pick_lrc_text(
                 song, duration, asr_text, lyrics_cache,
                 min_score=0.0 if args.lyrics_source == "lrc" else 0.45,
-                language=lang_code, asr_words=asr_anchor_words(result), video_title=video.stem,
+                language=lang_code, asr_words=asr_anchor_words(result),
+                video_title=video_title_hint or video.stem,
+                video_channel=video_channel_hint,
             )
 
     warnings = []

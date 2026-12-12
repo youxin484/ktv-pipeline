@@ -998,3 +998,246 @@ def test_vocal_onset_uses_supported_raw_ctc_first_glyph(tmp_path):
 
     assert result[0]["start"] == pytest.approx(1.0)
     assert result[0]["chars"][0] == pytest.approx((1.0, 1.40))
+
+
+def test_offline_mv_scoring_avoids_shortened_and_derivative_versions():
+    cands = [
+        {
+            "id": "short",
+            "title": "Michael Jackson - Thriller (Official Video - Shortened Version)",
+            "channel": "Michael Jackson",
+            "duration": 202,
+            "description": 'Michael Jackson - "Thriller" (Shortened Version)',
+            "channel_is_verified": True,
+            "url": "https://youtu.be/short",
+        },
+        {
+            "id": "cover",
+            "title": "Thriller - Acoustic Cover by Someone",
+            "channel": "CoverGuy",
+            "duration": 240,
+            "description": "",
+            "url": "https://youtu.be/cover",
+        },
+        {
+            "id": "nightcore",
+            "title": "Thriller (Nightcore / Sped Up / 8D Audio)",
+            "channel": "NC",
+            "duration": 180,
+            "description": "",
+            "url": "https://youtu.be/nc",
+        },
+        {
+            "id": "karaoke",
+            "title": "Thriller (Karaoke / Instrumental / 1 Hour)",
+            "channel": "Sing",
+            "duration": 300,
+            "description": "",
+            "url": "https://youtu.be/kar",
+        },
+        {
+            "id": "topic",
+            "title": "Thriller (2003 Edit)",
+            "channel": "Michael Jackson",
+            "duration": 312,
+            "description": "Provided to YouTube by Epic Thriller (2003 Edit) · Michael Jackson",
+            "channel_is_verified": True,
+            "url": "https://youtu.be/topic",
+        },
+        {
+            "id": "lyrics",
+            "title": "Michael Jackson - Thriller (Lyrics)",
+            "channel": "LyricLandia",
+            "duration": 358,
+            "description": "",
+            "url": "https://youtu.be/lyrics",
+        },
+    ]
+    best, idx = ktv.pick_offline_mv("Thriller", cands)
+    assert best["id"] == "topic" and idx == 5
+    # 非标准版分数显著低于官方标准版
+    short_score = ktv.score_mv_candidate(cands[0], song="Thriller", rank=0)
+    topic_score = ktv.score_mv_candidate(cands[4], song="Thriller", rank=4)
+    assert topic_score > short_score + 30
+    for bad_idx in (1, 2, 3):
+        assert ktv.score_mv_candidate(cands[bad_idx], song="Thriller", rank=bad_idx) < 0
+    # 明确搜 Official Music Video 与普通 Cover 时，Official Music Video 胜出
+    mv_cand = {"id": "mv", "title": "Artist - Song (Official Music Video)", "channel": "Artist", "duration": 225, "url": "u1"}
+    teaser_cand = {"id": "t", "title": "Artist - Song (Official Teaser)", "channel": "Artist", "duration": 120, "url": "u2"}
+    assert ktv.pick_offline_mv("Song", [teaser_cand, mv_cand])[0]["id"] == "mv"
+    # 用户主动搜 Cover 时不误伤 Cover
+    assert ktv.score_mv_candidate(cands[1], song="Thriller Cover", rank=0) > ktv.score_mv_candidate(cands[1], song="Thriller", rank=0) + 40
+
+
+def test_parse_artist_track_from_title_handles_common_formats():
+    assert ktv.parse_artist_track_from_title(
+        "Michael Jackson - Thriller (Official Video - Shortened Version)", song="Thriller"
+    ) == ("Michael Jackson", "Thriller")
+    assert ktv.parse_artist_track_from_title(
+        "Thriller - Michael Jackson (Official Video)", song="Thriller"
+    ) == ("Michael Jackson", "Thriller")
+    assert ktv.parse_artist_track_from_title(
+        "Thriller (2003 Edit)", song="Thriller", channel="Michael Jackson - Topic"
+    ) == ("Michael Jackson", "Thriller")
+    assert ktv.parse_artist_track_from_title(
+        "周杰倫 Jay Chou【晴天 Sunny Day】Official MV", song="晴天"
+    ) == ("周杰倫 Jay Chou", "晴天 Sunny Day")
+    assert ktv.parse_artist_track_from_title(
+        "Thriller (Lyrics)", song="Thriller", channel="LyricLandia"
+    ) == ("", "")
+
+
+def test_lrc_secondary_lookup_uses_artist_and_track_from_video_title(monkeypatch, tmp_path):
+    lyrics = [
+        "It's close to midnight and something evil's lurking in the dark",
+        "Under the moonlight you see a sight that almost stops your heart",
+        "You try to scream but terror takes the sound before you make it",
+        "You start to freeze as horror looks you right between the eyes",
+    ]
+    asr_text = " ".join(lyrics)
+    structured_calls = []
+
+    # 1) Bare query 未命中，从 "Artist - Title (...)" 二次精确查 LRCLIB 命中
+    monkeypatch.setattr(ktv, "_lrc_candidates", lambda q: [])
+    def fake_structured(track, artist, timeout=20):
+        structured_calls.append((track, artist))
+        return [{
+            "id": 7023103, "duration": 312.0, "trackName": "Thriller", "artistName": "Michael Jackson",
+            "rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+            "synced_rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+        }]
+    monkeypatch.setattr(ktv, "_lrc_candidates_by_artist_track", fake_structured)
+
+    out, meta = ktv.pick_lrc_text(
+        "Thriller", 312.0, asr_text, tmp_path / "lrc1.json",
+        language="en", video_title="Michael Jackson - Thriller (Official Video - Shortened Version)",
+    )
+    assert structured_calls == [("Thriller", "Michael Jackson")]
+    assert out == lyrics and meta["source"] == "7023103/Thriller"
+
+    # 2) Topic 标题无 " - " 时，利用 video_channel 补全歌手二次精确查 LRCLIB 命中
+    structured_calls.clear()
+    out2, meta2 = ktv.pick_lrc_text(
+        "Thriller", 312.0, asr_text, tmp_path / "lrc2.json",
+        language="en", video_title="Thriller (2003 Edit)", video_channel="Michael Jackson",
+    )
+    assert structured_calls == [("Thriller", "Michael Jackson")]
+    assert out2 == lyrics and meta2["source"] == "7023103/Thriller"
+
+
+def test_auto_ktv_offline_mode_uses_offline_mv_scoring(monkeypatch, tmp_path):
+    picked = {}
+    cands = [
+        {"id": "s1", "title": "Artist - Demo (Official Video - Shortened Version)", "channel": "Artist", "duration": 180, "url": "https://youtu.be/s1"},
+        {"id": "ok", "title": "Artist - Demo (Official Music Video)", "channel": "Artist", "duration": 240, "url": "https://youtu.be/ok"},
+    ]
+    monkeypatch.setattr(ktv, "search_candidates", lambda *a: list(cands))
+    monkeypatch.setattr(ktv, "pick_official_mv", lambda *a: pytest.fail("offline_text must not call LLM pick"))
+    def fake_download(cand, dest, *a):
+        picked["cand"] = cand
+        out = dest / "Artist - Demo (Official Music Video).mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"mp4")
+        return out
+    monkeypatch.setattr(ktv, "download_mv", fake_download)
+    monkeypatch.setattr(ktv, "require_tool", lambda *a: "ffprobe")
+    monkeypatch.setattr(ktv, "run_cmd", lambda *a, **kw: SimpleNamespace(stdout="1080\n", rc=0, tail=""))
+
+    args = auto_ktv.build_parser().parse_args([
+        "Demo", "--offline-text", "--cache-downloads", str(tmp_path / "dl"),
+    ])
+    video, url, used_pick = auto_ktv.resolve_video("Demo", args, ktv.ApiBudget(2))
+    assert used_pick is False
+    assert picked["cand"]["id"] == "ok" and url == "https://youtu.be/ok"
+    side = json.loads(Path(str(video) + ".source.json").read_text(encoding="utf-8"))
+    assert side["channel"] == "Artist" and side["title"] == cands[1]["title"]
+    assert side["pick_version"] == auto_ktv.OFFLINE_PICK_CACHE_VERSION
+
+
+def test_explicit_artist_track_query_prefers_structured_lrclib_then_falls_back(monkeypatch, tmp_path):
+    assert ktv.parse_explicit_artist_track("Michael Jackson - Thriller") == ("Michael Jackson", "Thriller")
+    assert ktv.parse_explicit_artist_track("周杰伦 / 晴天") == ("周杰伦", "晴天")
+    assert ktv.parse_explicit_artist_track("周杰伦《晴天》") == ("周杰伦", "晴天")
+    assert ktv.parse_explicit_artist_track("Thriller") == ("", "")
+    assert ktv.parse_explicit_artist_track("Jay-Z") == ("", "")
+    assert ktv.parse_explicit_artist_track("DECO＊27 テレパシ（MV版） feat. 初音ミク") == ("", "")
+
+    lyrics = ["故事的小黃花", "從出生那年就飄著", "消失的下雨天", "我好想再淋一遍"]
+    asr_text = "".join(lyrics)
+    events = []
+
+    def fake_structured(track, artist, timeout=20):
+        events.append(("structured", artist, track))
+        return [{
+            "id": 9001, "duration": 269.0, "trackName": "晴天", "artistName": "周杰伦",
+            "rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+            "synced_rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+        }]
+    def fail_fuzzy(q):
+        events.append(("fuzzy", q))
+        return []
+
+    monkeypatch.setattr(ktv, "_lrc_candidates_by_artist_track", fake_structured)
+    monkeypatch.setattr(ktv, "_lrc_candidates", fail_fuzzy)
+
+    out, meta = ktv.pick_lrc_text("周杰伦《晴天》", 269.0, asr_text, tmp_path / "lrc_exp.json", language="zh")
+    assert out == lyrics and meta["source"] == "9001/晴天"
+    # 结构化命中后无需再做模糊查询
+    assert events == [("structured", "周杰伦", "晴天")]
+
+    # 结构化未命中时，平滑回退到模糊查询
+    events.clear()
+    monkeypatch.setattr(ktv, "_lrc_candidates_by_artist_track", lambda t, a, timeout=20: (events.append(("structured", a, t)), [])[1])
+    def fallback_fuzzy(q):
+        events.append(("fuzzy", q))
+        return [{
+            "id": 9002, "duration": 269.0, "trackName": "晴天", "artistName": "周杰倫",
+            "rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+            "synced_rows": [(10.0 + i * 5, line) for i, line in enumerate(lyrics)],
+        }]
+    monkeypatch.setattr(ktv, "_lrc_candidates", fallback_fuzzy)
+    out2, meta2 = ktv.pick_lrc_text("周杰伦 / 晴天", 269.0, asr_text, tmp_path / "lrc_fb.json", language="zh")
+    assert out2 == lyrics and meta2["source"] == "9002/晴天"
+    assert events == [("structured", "周杰伦", "晴天"), ("fuzzy", "晴天 周杰伦")]
+
+
+def test_offline_cache_version_v2_ignores_legacy_downloads(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "downloads"
+    legacy_dir = cache_dir / "oldhash-1080"
+    legacy_dir.mkdir(parents=True)
+    legacy_mp4 = legacy_dir / "Michael Jackson - Thriller (Official Video - Shortened Version).mp4"
+    legacy_mp4.write_bytes(b"legacy-short")
+    ktv.write_song_cache(Path(str(legacy_mp4) + ".source.json"), "Thriller", {
+        "url": "https://youtu.be/short", "title": legacy_mp4.stem, "height": 1080,
+    })
+
+    # 旧缓存没有 pick_version=v2，必须跳过，避免复用旧版短剪辑
+    assert auto_ktv.find_cached_video(cache_dir, "Thriller", 1080, pick_version="v2") is None
+
+    searches = []
+    cands = [
+        {"id": "short", "title": "Michael Jackson - Thriller (Official Video - Shortened Version)", "channel": "Michael Jackson", "duration": 202, "url": "https://youtu.be/short"},
+        {"id": "full", "title": "Thriller (2003 Edit)", "channel": "Michael Jackson", "duration": 312, "description": "Provided to YouTube by Epic", "url": "https://youtu.be/full"},
+    ]
+    monkeypatch.setattr(ktv, "search_candidates", lambda *a: (searches.append(a[0]), list(cands))[1])
+    def fake_download(cand, dest, *a):
+        out = dest / f"{cand['id']}.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"v2-full-video")
+        return out
+    monkeypatch.setattr(ktv, "download_mv", fake_download)
+    monkeypatch.setattr(ktv, "require_tool", lambda *a: "ffprobe")
+    monkeypatch.setattr(ktv, "run_cmd", lambda *a, **kw: SimpleNamespace(stdout="1080\n", rc=0, tail=""))
+
+    args = auto_ktv.build_parser().parse_args([
+        "Thriller", "--offline-text", "--cache-downloads", str(cache_dir),
+    ])
+    v1, url1, _ = auto_ktv.resolve_video("Thriller", args, ktv.ApiBudget(2))
+    assert url1 == "https://youtu.be/full"
+    assert auto_ktv.OFFLINE_PICK_CACHE_VERSION in v1.parts
+    assert len(searches) == 1
+
+    # 第二次直接命中 v2 缓存，不再重搜
+    v2, url2, _ = auto_ktv.resolve_video("Thriller", args, ktv.ApiBudget(2))
+    assert v2 == v1 and url2 == "https://youtu.be/full"
+    assert len(searches) == 1
