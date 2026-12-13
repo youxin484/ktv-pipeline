@@ -416,7 +416,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-duration", type=kp.duration_limit, default=600.0, help="候选及实际时长上限（秒），0 不限")
     p.add_argument("--mode", default="alternating")
     p.add_argument("--asr-model", default="medium")
-    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v4、v3.5、v3、v2；baseline 使用原版）")
+    p.add_argument("--aligner-ckpt", type=Path,
+                   help="微调 .pt 权重（未指定时 ja 优先 song-mms-v5-ja.pt，其余依次尝试 v4、v3.5、v3、v2；baseline 使用原版）")
     p.add_argument("--language", default="", help="歌词语言，如 ja / zh / en；默认自动识别")
     p.add_argument("--separate-vocals", action="store_true", default=True)
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false")

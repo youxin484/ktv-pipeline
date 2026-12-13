@@ -217,6 +217,40 @@ def test_default_checkpoint_prefers_installed_v4(tmp_path, monkeypatch):
     assert ktv.resolve_aligner_checkpoint("baseline") is None
 
 
+def test_ja_language_auto_routes_to_v5_ja_and_respects_overrides(tmp_path, monkeypatch):
+    v35 = tmp_path / "song-mms-v3.5.pt"
+    v4 = tmp_path / "song-mms-v4.pt"
+    v5ja = tmp_path / "song-mms-v5-ja.pt"
+    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", v4)
+    v35.touch()
+    v4.touch()
+
+    # When v5-ja is missing, ja safely falls back to v4 (and v3.5 if v4 is absent).
+    assert ktv.resolve_aligner_checkpoint(language="ja") == v4
+    assert ktv.resolve_aligner_checkpoint(language="zh") == v4
+    assert ktv.resolve_aligner_checkpoint(language="en") == v4
+
+    # When v5-ja is present, ja automatically routes to it while zh/en stay on v4.
+    v5ja.touch()
+    assert ktv.resolve_aligner_checkpoint(language="ja") == v5ja
+    assert ktv.resolve_aligner_checkpoint(language="JA") == v5ja
+    assert ktv.resolve_aligner_checkpoint(language="zh") == v4
+    assert ktv.resolve_aligner_checkpoint(language="en") == v4
+    assert ktv.resolve_aligner_checkpoint() == v4
+
+    # Explicit checkpoint always overrides language routing.
+    assert ktv.resolve_aligner_checkpoint(v4, language="ja") == v4
+    assert ktv.resolve_aligner_checkpoint(v35, language="ja") == v35
+    assert ktv.resolve_aligner_checkpoint("baseline", language="ja") is None
+
+    # auto_ktv summary preserves the routed checkpoint filename for QQ/UI reporting.
+    import auto_ktv
+    ja_sum = auto_ktv.alignment_summary({"alignment": "mms_fa", "aligner_checkpoint": str(v5ja), "lyrics_source": "lrclib"})
+    zh_sum = auto_ktv.alignment_summary({"alignment": "mms_fa", "aligner_checkpoint": str(v4), "lyrics_source": "lrclib"})
+    assert ja_sum["checkpoint"] == "song-mms-v5-ja.pt"
+    assert zh_sum["checkpoint"] == "song-mms-v4.pt"
+
+
 def test_masked_pinyin_window_rejected_before_native_backtracking(monkeypatch):
     torch, audio, bundle = ctc.load_backend()
     vocab = bundle.get_dict(star=None)

@@ -12,7 +12,8 @@
 
 | 路径 | 内容 |
 |---|---|
-| `models\song-mms-v4.pt` | 生产默认对齐权重，来自 `training\runs\song-mms-v4b\best.pt` |
+| `models\song-mms-v5-ja.pt` | 日语专精权重（`ja` 自动路由优先使用），来自 `training\runs\song-mms-v5-ja\best.pt` |
+| `models\song-mms-v4.pt` | 全语种默认底座（`zh`/`en` 及无 `v5-ja` 时回退），来自 `training\runs\song-mms-v4b\best.pt` |
 | `models\song-mms-v3.5.pt` | 第一备选，建议保留 |
 | `models\song-mms-v3.pt` | 第二备选，建议保留 |
 | `models\song-mms-v2.pt` | 第三备选，可选 |
@@ -20,7 +21,7 @@
 | `bin\biliup.exe` | biliup-rs 上传工具 |
 | `bin\deno.exe` | YouTube 解签运行时。也可用 Node.js 22+ |
 
-安装自检和推理按 v4 → v3.5 → v3 → v2 查找权重。自检会提示实际选中的文件，四者均缺失或选中的文件为空时自检失败。推理在四个文件都缺失时使用原版 MMS_FA。可用 `--aligner-ckpt models\song-mms-v3.5.pt` 等参数固定旧版权重。
+安装自检按 `v4 → v3.5 → v3 → v2` 检查底座权重；实际推理未传 `--aligner-ckpt` 时，`ja` 自动优先加载 `v5-ja`（缺失回退 `v4`），其余语种按 `v4 → v3.5 → v3 → v2` 查找，均缺失时使用原版 MMS_FA。可用 `--aligner-ckpt models\song-mms-v4.pt` 等参数固定权重。
 
 [发布评测](training/README.md)中，v3.5 → v4 的三语等权 MAE 在压力集由 121.49 降至 120.59 ms（日语压力句尾 absP95 降低 99.3 ms），8 首真实缓存 MV 实测全部 0 告警、平均置信度由 0.5116 提升至 0.5142。
 

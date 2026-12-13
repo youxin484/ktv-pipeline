@@ -13,7 +13,14 @@
 
 ---
 
-## 默认对齐模型 `models/song-mms-v4.pt`
+## 默认对齐模型与语种自动路由（`v4` + `v5-ja`）
+
+默认全语种底座继续采用 `models/song-mms-v4.pt`（`training/runs/song-mms-v4b/best.pt`），并为日语新增专精权重 `models/song-mms-v5-ja.pt`（`training/runs/song-mms-v5-ja/best.pt`，Epoch 2）。未显式传入 `--aligner-ckpt` 时：
+- 识别或指定为日语（`language == "ja"`）且 `models/song-mms-v5-ja.pt` 存在时，自动优先路由到 `models/song-mms-v5-ja.pt`；
+- 中/英文（`zh` / `en`）、其他语种或 `v5-ja` 缺失时，自动回退到 **`v4 → v3.5 → v3 → v2 → 原版 MMS_FA`**；
+- 显式传入 `--aligner-ckpt` 时始终尊重用户指定的权重（或 `baseline`）。
+
+### 全语种底座 `models/song-mms-v4.pt`
 
 v4 从 `models/song-mms-v3.pt` 热启动，在三向歌曲零重叠数据集 `data_v4`（包含全部 100/100 首 PJS `pjs-manual-labels/v2` 手校假名拍标注，共 145 条切片）上训练 6 轮，采用干净开发集真实边界 MAE（`dev_boundary_mae_ms`）选模与早停，保留 `v3_dual_head` 结构与默认 Echo Gate `-12 dB` 相对门限。发布权重取自 `training/runs/song-mms-v4b/best.pt`（Epoch 6）。本地保留 `models/song-mms-v3.5.pt`、`models/song-mms-v3.pt`、`models/song-mms-v2.pt` 作为回退备选。
 
@@ -26,6 +33,12 @@ v4 从 `models/song-mms-v3.pt` 热启动，在三向歌曲零重叠数据集 `da
 | 压力 | 日语 | 110.38 → 108.01 | 235.76 → 232.87 | 298.23 → 296.13 | 344.87 → 343.67 |
 
 在 8 首真实缓存 MV 实测矩阵（覆盖日语慢板、日语快摇滚、高速 Vocaloid、英语放克/流行及中文歌曲）中，v4 与 v3.5 均实现 100% `mms_fa` 对齐、`0` 时间轴告警与 `0` 局部回退；v4 平均置信度由 **0.5116 升至 0.5142**，低置信度句（`<0.25`）由 **81 降至 77**，触发平滑句由 **64 降至 58**。
+
+### 日语专精权重 `models/song-mms-v5-ja.pt`
+
+v5-ja 基于 `data_v5`（在 `data_v4` 基础上新增 Ofuton-P 46 曲 / 406 切片、OnikuKurumi 56 曲 / 512 切片与 NamineRitsu 130 曲 / 3,747 切片）的 `train_ja80`（80% 日语 + 10% 中文 + 10% 英文混语回放，总计 6,723 条）从 `v4` 热启动，并在 991 条纯日语 `dev_ja` 上按 `dev_boundary_mae` 选中 **Epoch 2（`203.79 ms`）**。
+- 在锁定 3,568 条测试集上，日语干净句尾 MAE 由 **223.48 降至 206.85 ms**（`-16.63 ms`，absP95 由 **1533.2 降至 1264.5 ms**），日语压力句首由 **108.01 降至 99.15 ms**（`-8.86 ms`），中文基本持平；因英文干净句尾略退化（32.30 → 41.58 ms）故不覆盖全语种默认权重，而是专用于日语自动路由。
+- 在 5 首真实缓存日语 MV（《星と僕らと》《一番の宝物》《ライトダンス》《KICK BACK》《テレパシ》）实测中，全部 `0` 告警/`0` 回退，5 首平均置信度由 **0.4993 升至 0.5233**（《テレパシ》由 `0.2930` 升至 `0.3744`，《KICK BACK》由 `0.3040` 升至 `0.3350`），低置信句 `<0.25` 由 **54 降至 47**。
 
 七阶段时间轴依次处理干声证据、分段对齐、防漂移重对齐、塌缩修复、扫色平滑、全曲体检和 ASS 渲染。渲染支持随画幅调整画布和按字组定位假名注音，同轨尾字最多留黄 150 ms。
 
@@ -54,7 +67,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 ## 2. 配置
 
-启动时依次查找 `models/song-mms-v4.pt`、`models/song-mms-v3.5.pt`、`models/song-mms-v3.pt` 和 `models/song-mms-v2.pt`，均缺失时使用原版 MMS_FA。可用 `--aligner-ckpt <路径>` 指定权重，或用 `--aligner-ckpt baseline` 选择原版。原始对齐、局部修复窗口和最终字级时间可在 `work/entries_debug.json` 查看，全曲体检告警保存在 `work/meta.json` 的 `timeline_warnings` 字段。
+未显式指定 `--aligner-ckpt` 时按语种自动路由：日语（`ja`）优先加载 `models/song-mms-v5-ja.pt`，中/英及其他语种（或 `v5-ja` 缺失时）依次查找 `models/song-mms-v4.pt`、`models/song-mms-v3.5.pt`、`models/song-mms-v3.pt` 和 `models/song-mms-v2.pt`，均缺失时使用原版 MMS_FA。可用 `--aligner-ckpt <路径>` 强制指定权重，或用 `--aligner-ckpt baseline` 选择原版。原始对齐、局部修复窗口和最终字级时间可在 `work/entries_debug.json` 查看，全曲体检告警保存在 `work/meta.json` 的 `timeline_warnings` 字段。
 
 首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 

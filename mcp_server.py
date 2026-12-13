@@ -154,7 +154,7 @@ TOOL_DEFINITION = {
             },
             "aligner_ckpt": {
                 "type": "string",
-                "description": "本地 .pt 权重路径。默认优先 models/song-mms-v4.pt，缺失时依次尝试 v3.5、v3、v2。填 baseline 使用原版 MMS_FA。",
+                "description": "本地 .pt 权重路径。未指定时 ja 自动优先 models/song-mms-v5-ja.pt，其余语种默认优先 models/song-mms-v4.pt（缺失依次尝试 v3.5、v3、v2）。填 baseline 使用原版 MMS_FA。",
             },
         },
         "additionalProperties": False,
