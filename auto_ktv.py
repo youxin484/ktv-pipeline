@@ -93,6 +93,15 @@ def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0, pick_vers
 # ---------------------------------------------------------------- 选片 + 下载
 
 
+def _song_label_from_candidate(cand: dict) -> str:
+    title = str(cand.get("title") or "").strip()
+    channel = str(cand.get("channel") or "").strip()
+    artist, track = kp.parse_artist_track_from_title(title, "", channel)
+    if artist and track:
+        return f"{artist} - {track}"
+    return kp._strip_title_noise(title) or title or str(cand.get("id") or "video")
+
+
 def resolve_video(song: str, args, budget: kp.ApiBudget):
     """返回 (video_path, source_url, 是否用了选片调用)。"""
     if args.video:
@@ -100,6 +109,37 @@ def resolve_video(song: str, args, budget: kp.ApiBudget):
         if not v.exists():
             raise kp.fail("--video 指定的文件不存在：%s" % v)
         return v, args.source or "", False
+
+    if re.match(r"^https?://", str(song or "").strip(), flags=re.I):
+        import identify_song
+
+        parsed = identify_song.identify_url(song)
+        if not parsed.get("ok") or parsed.get("kind") != "video_url":
+            raise kp.fail(parsed.get("reason") or "仅支持白名单 YouTube / B站 视频链接")
+        direct_url = parsed["url"]
+        kp.emit("search", "解析直链视频元数据")
+        best = kp.probe_url_candidate(direct_url, args.proxy, args.cookies_from_browser)
+        best = kp.filter_candidates([best], args.min_duration, args.max_duration)[0]
+        resolved_song = _song_label_from_candidate(best)
+        kp.log("[直链] %s（%s｜%s）" % (best["title"][:60], best["channel"][:20], kp.fmt_mmss(best.get("duration") or 0)))
+        dest = Path(args.cache_downloads) / OFFLINE_PICK_CACHE_VERSION
+        dest.mkdir(parents=True, exist_ok=True)
+        video = kp.download_mv(best, dest, args.proxy, args.cookies_from_browser,
+                               getattr(args, "max_height", 1080))
+        os.utime(video, None)
+        try:
+            ffprobe = kp.require_tool("ffprobe", "FFPROBE_BIN", "请安装 ffprobe")
+            height = kp.run_cmd([ffprobe, "-v", "error", "-select_streams", "v:0",
+                                 "-show_entries", "stream=height", "-of", "csv=p=0", str(video)],
+                                echo=False, timeout=30).stdout.strip()
+            kp.write_song_cache(Path(str(video) + ".source.json"), resolved_song, {
+                "url": best["url"], "title": best.get("title") or "",
+                "channel": best.get("channel") or "", "id": best.get("id") or "",
+                "height": int(height), "pick_version": OFFLINE_PICK_CACHE_VERSION,
+            })
+        except (kp.KtvError, OSError, ValueError) as exc:
+            kp.log("视频缓存身份写入失败：%s" % exc, "警告")
+        return video, args.source or best.get("url") or direct_url, False
 
     hit = find_cached_video(
         Path(args.cache_downloads), song, args.max_height, pick_version=OFFLINE_PICK_CACHE_VERSION,
@@ -249,6 +289,17 @@ def _run_song(song: str, args) -> dict:
     budget = kp.ApiBudget(limit=MAX_API_CALLS)
 
     video, source_url, _ = resolve_video(song, args, budget)
+    if re.match(r"^https?://", str(song or "").strip(), flags=re.I):
+        side = Path(str(video) + ".source.json")
+        if side.is_file():
+            try:
+                side_data = json.loads(side.read_text(encoding="utf-8"))
+                song = str(side_data.get("song") or "").strip() or sanitize_title(video.stem, 60)
+            except Exception:
+                song = sanitize_title(video.stem, 60)
+        else:
+            song = sanitize_title(video.stem, 60)
+        args.song = song
     if not args.video:
         trim_downloads(Path(args.cache_downloads), active=video)
 

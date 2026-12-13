@@ -645,6 +645,45 @@ def search_candidates(song: str, count: int, proxy, cookies):
     return cands
 
 
+def probe_url_candidate(url: str, proxy, cookies) -> dict:
+    """Fetch single-video metadata via yt-dlp without downloading (for direct URL mode)."""
+    cmd = ytdlp_base() + [
+        "--no-playlist",
+        "--dump-single-json",
+        "--skip-download",
+        "--no-warnings",
+    ]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    cmd += ytdlp_cookie_args(cookies)
+    cmd += ytdlp_runtime_args()
+    cmd.append(url)
+    res = run_cmd(cmd, echo=False, check=False, timeout=45)
+    obj = None
+    for line in reversed(res.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    if not isinstance(obj, dict):
+        raise fail("yt-dlp 无法解析该链接（%s）。\n%s" % (url[:120], res.tail))
+    vid = obj.get("id") or ""
+    resolved_url = obj.get("webpage_url") or url
+    return {
+        "id": vid,
+        "title": (obj.get("title") or "").strip(),
+        "duration": obj.get("duration"),
+        "channel": (obj.get("channel") or obj.get("uploader") or obj.get("channel_id") or "").strip(),
+        "url": resolved_url,
+        "view_count": obj.get("view_count") or 0,
+        "description": (obj.get("description") or "").strip(),
+        "channel_is_verified": bool(obj.get("channel_is_verified")),
+    }
+
+
 # 离线选片（零 Token）通用打分规则：规避剪短版/翻唱/二创/纯伴奏，偏向官方原版/Topic 标准单曲。
 _OFFLINE_STRONG_PENALTY_TERMS = (
     ("shortened", r"\bshortened(?:\s+version)?\b"),
