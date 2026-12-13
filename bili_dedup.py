@@ -394,12 +394,20 @@ def find_duplicate(
     for entry in _all_ledger_entries(ledger):
         if not isinstance(entry, dict):
             continue
-        entry_vid = str(entry.get("video_id") or "").strip() or extract_video_id(entry.get("source_url") or "")
-        if cand_vid and entry_vid and cand_vid == entry_vid:
+        entry_bvid = str(entry.get("bvid") or "").strip()
+        entry_vids = {
+            v for v in (
+                str(entry.get("video_id") or "").strip(),
+                extract_video_id(entry.get("source_url") or ""),
+                f"bili:{entry_bvid}" if entry_bvid else "",
+            )
+            if v
+        }
+        if cand_vid and cand_vid in entry_vids:
             return {
                 "matched_by": "video_id",
                 "title": str(entry.get("title") or entry.get("song") or ""),
-                "bvid": str(entry.get("bvid") or ""),
+                "bvid": entry_bvid,
                 "source_url": str(entry.get("source_url") or ""),
                 "scheduled_at": int(entry.get("scheduled_at") or 0),
             }
@@ -442,11 +450,10 @@ def check_auto_upload_eligibility(
     lyrics_source: str,
     alignment: str,
     timeline_warnings: int,
-    source_url: str,
+    source_url: str = "",
 ) -> tuple[str | None, str]:
-    """Quality & source gate for automatic Bilibili uploads."""
-    if is_bilibili_source_url(source_url):
-        return "skipped_bili_source", "原视频来自 B 站，跳过自动转载投稿"
+    """Quality gate for automatic Bilibili uploads (allows bilibili.com/b23.tv sources)."""
+    _ = source_url  # 保留参数兼容旧调用，站内视频允许加完 KTV 字幕后参与自动投稿（仍受频道防重保护）
     if str(lyrics_source or "").strip().lower() == "asr":
         return "skipped_quality", "未命中歌词库（纯 ASR），跳过自动投稿"
     if str(alignment or "").strip().lower() != "mms_fa":

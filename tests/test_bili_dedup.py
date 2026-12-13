@@ -121,10 +121,18 @@ def test_fetch_channel_archives_falls_back_to_public_space(monkeypatch, tmp_path
 
 
 def test_auto_upload_quality_gate_daily_limit_and_stagger():
-    # 1) 质量与来源门禁
+    # 1) 质量门禁（允许 B 站源视频参与自动投稿，仍拦截 ASR / 非 MMS_FA / 有时间轴告警）
     assert bili_dedup.check_auto_upload_eligibility(
         lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
         source_url="https://www.youtube.com/watch?v=abc12345678",
+    ) == (None, "")
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://www.bilibili.com/video/BV1other12345",
+    ) == (None, "")
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://b23.tv/xyz999",
     ) == (None, "")
     assert bili_dedup.check_auto_upload_eligibility(
         lyrics_source="asr", alignment="mms_fa", timeline_warnings=0,
@@ -138,14 +146,6 @@ def test_auto_upload_quality_gate_daily_limit_and_stagger():
         lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=2,
         source_url="https://www.youtube.com/watch?v=abc12345678",
     )[0] == "skipped_quality"
-    assert bili_dedup.check_auto_upload_eligibility(
-        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
-        source_url="https://www.bilibili.com/video/BV147ywzyEjE",
-    )[0] == "skipped_bili_source"
-    assert bili_dedup.check_auto_upload_eligibility(
-        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
-        source_url="https://b23.tv/xyz999",
-    )[0] == "skipped_bili_source"
 
     # 2) 每日自动投稿计数（只计当天 auto=True）
     now_ts = time.time()
@@ -242,11 +242,11 @@ def test_auto_upload_bili_pipeline_gates_dedup_limit_and_error_isolation(monkeyp
     assert res_dup["upload"]["duplicate_bvid"] == "BV1new123456"
     assert len(calls) == 1  # 未再次调用 biliup
 
-    # 3) ASR 歌词 / 时间轴告警 / B站来源 → 质量门禁拦截（仍输出 MP4）
+    # 3) ASR 歌词 / 非 MMS_FA / 时间轴告警 → 质量门禁拦截（仍输出 MP4）
     for overrides, src, expected in [
         ({"lyrics_source": "asr"}, "https://youtu.be/aaa11111111", "skipped_quality"),
+        ({"alignment": "stable_ts"}, "https://youtu.be/ccc33333333", "skipped_quality"),
         ({"timeline_warnings": ["warn1"]}, "https://youtu.be/bbb22222222", "skipped_quality"),
-        ({}, "https://www.bilibili.com/video/BV147ywzyEjE", "skipped_bili_source"),
     ]:
         sub = tmp_path / expected / src[-6:]
         lp, sub_calls = _stub_run_song_env(monkeypatch, sub, summary_overrides=overrides, source_url=src)
@@ -258,6 +258,37 @@ def test_auto_upload_bili_pipeline_gates_dedup_limit_and_error_isolation(monkeyp
         assert r["ok"] is True and Path(r["output"]).is_file()
         assert r["upload"]["upload_status"] == expected
         assert len(sub_calls) == 0
+
+    # 3b) B 站视频源允许自动投稿，但若命中自己频道已有同 BV 仍会被频道防重拦截
+    bili_sub = tmp_path / "bili_src_ok"
+    lp_bili, bili_calls = _stub_run_song_env(
+        monkeypatch, bili_sub,
+        source_url="https://www.bilibili.com/video/BV1src012345",
+        channel_items=[{
+            "bvid": "BV1own012345",
+            "title": "频道旧歌 逐字扫色字幕",
+            "song_key": "频道旧歌",
+            "source_url": "",
+            "video_id": "",
+        }],
+    )
+    a_bili = auto_ktv.build_parser().parse_args([
+        "Bili Source Song", "--offline-text", "--auto-upload-bili",
+        "--outdir", str(bili_sub / "out"), "--cache-downloads", str(bili_sub / "dl"), "--bili-ledger", str(lp_bili),
+    ])
+    r_bili = auto_ktv.run_song("Bili Source Song", a_bili)
+    assert r_bili["ok"] is True and r_bili["upload"]["upload_status"] == "uploaded"
+    assert len(bili_calls) == 1
+    # 再次点同一站内 BV 源，或直接点自己频道已有 BV，均命中防重跳过
+    r_bili_dup = auto_ktv.run_song("Another Name Same Bili Source", a_bili)
+    assert r_bili_dup["upload"]["upload_status"] == "skipped_duplicate"
+    assert len(bili_calls) == 1
+    assert bili_dedup.find_duplicate(
+        bili_dedup.load_ledger(lp_bili),
+        song="随便名字",
+        title="随便名字",
+        source_url="https://www.bilibili.com/video/BV1own012345",
+    )["bvid"] == "BV1own012345"
 
     # 4) 每日上限拦截（使用步骤 1 已写入 1 条今日自动投稿的 ledger_path，换一首全新 YouTube 歌）
     _stub_run_song_env(monkeypatch, tmp_path / "cap", source_url="https://youtu.be/fresh9999999")
