@@ -1069,6 +1069,35 @@ def test_offline_mv_scoring_avoids_shortened_and_derivative_versions():
     assert ktv.score_mv_candidate(cands[1], song="Thriller Cover", rank=0) > ktv.score_mv_candidate(cands[1], song="Thriller", rank=0) + 40
 
 
+def test_offline_mv_picker_rejects_ja_karaoke_and_prefers_bracketed_official(tmp_path):
+    cands = [
+        {"id": "tft", "title": "Hoshimachi Suisei – BIBBIDIBA / THE FIRST TAKE", "channel": "THE FIRST TAKE", "duration": 231, "view_count": 3_331_366, "url": "u1"},
+        {"id": "mv", "title": "Hoshimachi Suisei - BIBBIDIBA (official)", "channel": "Suisei Channel", "duration": 172, "view_count": 187_597_985, "url": "u2"},
+        {"id": "karaoke", "title": "【カラオケ】ビビデバ / 星街すいせい - VTuber", "channel": "カラオケ歌っちゃ王", "duration": 171, "view_count": 1_356_055, "url": "u3"},
+        {"id": "react", "title": "星街すいせい - ビビデバ / THE FIRST TAKE リアクション", "channel": "Coffee & Reactions", "duration": 355, "view_count": 4_160, "url": "u4"},
+        {"id": "band", "title": "Bibideba / Suisei Hoshimachi | Symphonic Band", "channel": "大阪桐蔭高等学校吹奏楽部OB会", "duration": 123, "view_count": 166_453, "url": "u5"},
+    ]
+    best, idx = ktv.pick_offline_mv("ビビデバ", cands)
+    assert best["id"] == "mv" and idx == 2
+    assert ktv.score_mv_candidate(cands[2], song="ビビデバ", rank=2) < 0
+    assert ktv.score_mv_candidate(cands[3], song="ビビデバ", rank=3) < 0
+    assert ktv.score_mv_candidate(cands[4], song="ビビデバ", rank=4) < 0
+
+    # Stale v2 cache containing a karaoke track must be skipped by find_cached_video
+    cache_dir = tmp_path / "downloads" / auto_ktv.OFFLINE_PICK_CACHE_VERSION / "abc"
+    cache_dir.mkdir(parents=True)
+    bad = cache_dir / "【カラオケ】ビビデバ.mp4"
+    bad.write_bytes(b"fake")
+    ktv.write_song_cache(
+        bad.with_name(bad.name + ".source.json"),
+        "ビビデバ",
+        {"title": "【カラオケ】ビビデバ / 星街すいせい", "channel": "カラオケ歌っちゃ王",
+         "height": 1080, "pick_version": auto_ktv.OFFLINE_PICK_CACHE_VERSION},
+    )
+    assert auto_ktv.find_cached_video(tmp_path / "downloads", "ビビデバ", 1080,
+                                      pick_version=auto_ktv.OFFLINE_PICK_CACHE_VERSION) is None
+
+
 def test_parse_artist_track_from_title_handles_common_formats():
     assert ktv.parse_artist_track_from_title(
         "Michael Jackson - Thriller (Official Video - Shortened Version)", song="Thriller"

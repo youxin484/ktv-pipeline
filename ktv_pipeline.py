@@ -658,15 +658,15 @@ _OFFLINE_STRONG_PENALTY_TERMS = (
     ("试听", r"试听|試聽"),
     ("片段", r"片段|剪辑|剪輯"),
     ("cover", r"\bcover\b"),
-    ("翻唱", r"翻唱|歌ってみた|弹唱|彈唱"),
-    ("reaction", r"\breact(?:ion|s\s+to)?\b"),
+    ("翻唱", r"翻唱|歌ってみた|弾いてみた|踊ってみた|吹奏楽|弹唱|彈唱|演奏"),
+    ("reaction", r"\breact(?:ions?|s\s+to)?\b|リアクション"),
     ("nightcore", r"\bnightcore\b"),
     ("sped up", r"\bsped[\s\-_]*up\b|\bspeed[\s\-_]*up\b"),
     ("slowed", r"\bslowed\b"),
     ("1 hour", r"\b(?:1|10|24)\s*hours?\b|\b(?:1|10)hr\b"),
     ("loop", r"\bloop(?:ed)?\b"),
-    ("karaoke", r"\bkaraoke\b"),
-    ("instrumental", r"\binstrumental\b|\boff[\s\-_]*vocal\b|\bbacking\s+track\b"),
+    ("karaoke", r"\bkaraoke\b|カラオケ|卡拉\s*ok|\bktv\s*版"),
+    ("instrumental", r"\binstrumental\b|\boff[\s\-_]*vocal\b|\bbacking\s+track\b|オフボーカル|ガイドメロディ|\binst\.?\b"),
     ("伴奏", r"伴奏|纯音乐|純音樂|消音|无人声|無人聲"),
     ("8d", r"\b8d\b"),
     ("remix", r"\bremix\b|\bmashup\b"),
@@ -677,14 +677,27 @@ _OFFLINE_STRONG_PENALTY_TERMS = (
 )
 
 _OFFLINE_MODERATE_PENALTY_TERMS = (
-    ("lyrics", r"\blyrics?\b|\blyric\s+video\b|\bcolor\s+coded\b|歌词版|歌詞版|字幕版|中字|和訳|가사|해석|번역"),
+    ("lyrics", r"\blyrics?\b|\blyric\s+video\b|\bcolor\s+coded\b|歌词版|歌詞版|歌詞付き|字幕版|中字|和訳|가사|해석|번역"),
     ("live", r"\blive\b|\bconcert\b|\bfancam\b|现场|現場|演唱会|演唱會|直拍"),
+    ("first take", r"\bthe\s+first\s+take\b"),
 )
 
 _OFFLINE_OFFICIAL_TITLE_RE = re.compile(
-    r"\bofficial\s+(?:(?:4k|hd)\s+)?(?:music\s+video|video|mv|audio)\b|官方\s*mv|官方版|官方完整版|完整版",
+    r"\bofficial\s+(?:(?:4k|hd)\s+)?(?:music\s+video|video|mv|audio)\b"
+    r"|[\(\[【（]\s*official\s*[\)\]】）]"
+    r"|官方\s*mv|官方版|官方完整版|完整版|公式\s*(?:mv|ミュージックビデオ)",
     re.I,
 )
+
+
+def has_strong_mv_penalty(title: str, channel: str = "", song: str = "") -> bool:
+    """Return True if a candidate title/channel hits a non-standard strong penalty (karaoke/cover/inst/etc.)."""
+    haystack = unicodedata.normalize("NFKC", f"{title or ''} {channel or ''}")
+    song_norm = unicodedata.normalize("NFKC", song or "")
+    return any(
+        re.search(pattern, haystack, flags=re.I) and not re.search(pattern, song_norm, flags=re.I)
+        for _label, pattern in _OFFLINE_STRONG_PENALTY_TERMS
+    )
 
 
 def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
@@ -717,7 +730,7 @@ def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
     if cand.get("channel_is_verified") or re.search(r"\b(?:vevo|official)\b", channel_norm, flags=re.I):
         score += 6.0
 
-    # 4) 合理单曲时长加权（约 90s-480s）
+    # 4) 合理单曲时长加权（约 90s-480s）与温和播放量区分度
     dur = cand.get("duration")
     if isinstance(dur, (int, float)) and dur > 0:
         if 90.0 <= float(dur) <= 480.0:
@@ -726,6 +739,9 @@ def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
             score += 5.0
         else:
             score -= 20.0
+    views = cand.get("view_count")
+    if isinstance(views, (int, float)) and views >= 1000:
+        score += min(8.0, max(0.0, math.log10(float(views)) - 3.0) * 1.4)
 
     # 5) 歌名关键词命中度与 YouTube 原始排序温和保序
     query_tokens = [t for t in re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", song_norm.casefold()) if t]
