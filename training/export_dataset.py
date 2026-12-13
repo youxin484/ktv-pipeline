@@ -159,6 +159,30 @@ def canonical_song(title):
     return SONG_ALIASES.get(key, key)
 
 
+JA_SONG_ALIASES = {
+    "akatombo": "akatonbo",
+    "alps3030m": "arupusuichimanjaku",
+    "amehuri": "amefuri",
+    "aogebatootoshi": "aogebatoutoshi",
+    "arupusuitimanjaku": "arupusuichimanjaku",
+    "hanayorikiminikoiwazurai": "hanayorikimini",
+    "kintarou": "kintaro",
+    "tombi": "tonbi",
+    "tooryanse": "toryanse",
+    "urashimatarou": "urashimataro",
+}
+
+
+def canonical_ja_lab_song(stem):
+    """Normalize Japanese DB file stems across styles, pitch shifts, and romaji variants."""
+    cleaned = unicodedata.normalize("NFKC", stem).casefold()
+    cleaned = re.sub(r"(?:_?(?:\+-|\+|-)\d+)?_(?:normal|soft)$", "", cleaned)
+    cleaned = re.sub(r"(?:_low|_\d+_\d+|_ritsu|_teto)$", "", cleaned)
+    cleaned = re.sub(r"(?:(?<=[a-z_])[46]|(?<=2018)6)$", "", cleaned)
+    key = canonical_song(cleaned)
+    return JA_SONG_ALIASES.get(key, key)
+
+
 def gtsinger_words(audio):
     annotation = audio.with_suffix(".json")
     if annotation.is_file():
@@ -234,23 +258,32 @@ def annotation_text(path):
 
 
 def parse_lab(path):
-    """Read HTK ticks (100 ns); each label is a lexical word or phrase."""
-    intervals = []
+    """Read HTK ticks (100 ns) or decimal seconds; each label is a phone, word, or phrase."""
+    raw = []
     for number, row in enumerate(annotation_text(path).splitlines(), 1):
         if not row.strip() or row.lstrip().startswith("#"):
             continue
         try:
             start, end, label = row.split(maxsplit=2)
-            intervals.append(Interval(int(start) / 1e7, int(end) / 1e7, label.strip().strip('"')))
         except ValueError as exc:
             raise ValueError(f"{path}:{number}: expected start_tick end_tick label") from exc
+        raw.append((number, start, end, label.strip().strip('"')))
+    in_seconds = any("." in tok or "e" in tok.lower() for _, s, e, _ in raw for tok in (s, e))
+    intervals = []
+    for number, start, end, label in raw:
+        try:
+            if in_seconds:
+                intervals.append(Interval(float(start), float(end), label))
+            else:
+                intervals.append(Interval(int(start) / 10_000_000, int(end) / 10_000_000, label))
+        except ValueError as exc:
+            raise ValueError(f"{path}:{number}: invalid timestamp {start!r}..{end!r}") from exc
     return intervals
 
 
-# PJS uses Japanese HTK monophones. A consonant plus its following vowel
+# Japanese singing DBs use HTK monophones. A consonant plus its following vowel
 # contributes one timed mora; nasal and geminate closures have their own span.
-PJS_VOWELS = "aiueo"
-PJS_SYLLABLES = {
+JA_SYLLABLES = {
     "": "あ い う え お", "k": "か き く け こ", "g": "が ぎ ぐ げ ご",
     "s": "さ し す せ そ", "z": "ざ じ ず ぜ ぞ", "t": "た ち つ て と",
     "d": "だ ぢ づ で ど", "n": "な に ぬ ね の", "h": "は ひ ふ へ ほ",
@@ -259,40 +292,61 @@ PJS_SYLLABLES = {
     "sh": "しゃ し しゅ しぇ しょ", "j": "じゃ じ じゅ じぇ じょ",
     "ch": "ちゃ ち ちゅ ちぇ ちょ", "ts": "つぁ つぃ つ つぇ つぉ",
     "f": "ふぁ ふぃ ふ ふぇ ふぉ", "v": "ゔぁ ゔぃ ゔ ゔぇ ゔぉ",
+    "dy": "でゃ でぃ でゅ でぇ でょ", "ty": "てゃ てぃ てゅ てぇ てょ",
+    "fy": "ふゃ ふぃ ふゅ ふぇ ふょ", "kw": "くぁ くぃ く くぇ くぉ",
+    "gw": "ぐぁ ぐぃ ぐ ぐぇ ぐぉ",
     **{initial + "y": f"{kana}ゃ {kana} {kana}ゅ {kana}ぇ {kana}ょ"
        for initial, kana in zip("kgbpmnrh", "きぎびぴみにりひ", strict=True)},
 }
-PJS_SYLLABLES = {initial: dict(zip(PJS_VOWELS, kana.split(), strict=True))
-                 for initial, kana in PJS_SYLLABLES.items()}
+JA_SYLLABLES = {initial: dict(zip("aiueo", kana.split(), strict=True))
+                for initial, kana in JA_SYLLABLES.items()}
+PJS_VOWELS = "aiueo"
+PJS_SYLLABLES = JA_SYLLABLES
+JA_PAUSE_LABELS = {"exh", "gs", "vf", "xx", "br", "r"}
+JA_LARYNGEAL_MARKERS = {"glottalstop", "edge"}
 
 
-def pjs_morae(path):
+def ja_lab_morae(path, *, max_duration=None):
     morae = []
     consonant = None
     previous_end = 0.0
     for phone in parse_lab(path):
-        if not 0 <= phone.start <= phone.end or phone.start < previous_end - 0.001:
-            raise ValueError(f"{path}: nonmonotone phoneme timestamps")
-        previous_end = phone.end
-        if phone.start == phone.end:
-            continue
+        start, end = phone.start, phone.end
         name = phone.text
-        if no_voice_label(name) or name.casefold() in {"exh", "gs", "vf", "xx"}:
+        cf = name.casefold()
+        is_pause = no_voice_label(name) or cf in JA_PAUSE_LABELS
+        is_marker = cf in JA_LARYNGEAL_MARKERS
+        if not 0 <= start <= end or start < previous_end - 0.001:
+            raise ValueError(f"{path}: nonmonotone phoneme timestamps")
+        previous_end = end
+        if max_duration is not None and (is_pause or is_marker) and end > max_duration:
+            start = min(start, max_duration)
+            end = max(start, min(end, max_duration))
+        if start == end:
+            continue
+        if is_marker:
+            continue
+        if is_pause:
             consonant = None
         elif name in {"N", "cl", "q"}:
-            morae.append(Interval(phone.start, phone.end, "ん" if name == "N" else "っ"))
+            morae.append(Interval(start, end, "ん" if name == "N" else "っ"))
             consonant = None
-        # Only fold devoiced vowels. N is a moraic nasal, n a consonant.
-        elif (vowel := name.removesuffix(":").lower()) in PJS_SYLLABLES[""]:
+        # Fold devoiced vowels (A/I/U/E/O) cleanly while keeping N as moraic nasal.
+        elif (vowel := name.removesuffix(":").lower()) in JA_SYLLABLES[""]:
             initial = consonant.text if consonant else ""
-            spelling = PJS_SYLLABLES[initial][vowel]
-            morae.append(Interval(consonant.start if consonant else phone.start, phone.end, spelling))
+            spelling = JA_SYLLABLES[initial][vowel]
+            morae.append(Interval(consonant.start if consonant else start, end, spelling))
             consonant = None
-        elif name in PJS_SYLLABLES:
+        elif name == "w" and consonant is not None and consonant.text in {"k", "g"}:
+            consonant = Interval(consonant.start, end, consonant.text + "w")
+        elif name in JA_SYLLABLES:
             consonant = phone
         else:
-            raise ValueError(f"{path}: unsupported PJS phoneme {name!r}")
+            raise ValueError(f"{path}: unsupported JA phoneme {name!r}")
     return morae
+
+
+pjs_morae = ja_lab_morae
 
 
 def from_pjs(root, manual=None):
@@ -382,7 +436,95 @@ def make_phrase(words, lang):
     return Interval(words[0].start, words[-1].end, separator.join(w.text for w in words)), tuple(words)
 
 
+def _wav_duration_seconds(path):
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wav:
+            rate = wav.getframerate()
+            return wav.getnframes() / rate if rate > 0 else None
+    except (OSError, wave.Error):
+        return None
+
+
+def parse_ja_lab_spec(spec):
+    """Parse '--from-ja-lab' spec as either DIR or SOURCE|SINGER_ID|DIR."""
+    parts = spec.split("|", 2)
+    if len(parts) == 3:
+        source, singer_id, directory = parts
+        return source.strip() or "ja_lab", singer_id.strip(), Path(directory)
+    if len(parts) == 2:
+        source, directory = parts
+        root = Path(directory)
+        return source.strip() or "ja_lab", f"{source.strip() or 'ja_lab'}:{root.name}", root
+    root = Path(spec)
+    return "ja_lab", f"ja_lab:{root.name}", root
+
+
+def from_ja_lab_dir(root, *, source="ja_lab", singer_id="", song_map=None, stats=None):
+    """Import Japanese phoneme-level HTK .lab/.wav pairs sorted by path with canonical song_id."""
+    labs = sorted(root.rglob("*.lab"))
+    if not labs:
+        raise ValueError(f"{root}: no .lab files")
+    singer = singer_id or f"{source}:{root.name}"
+    report = stats if stats is not None else {}
+    report.setdefault("source", source)
+    report.setdefault("singer_id", singer)
+    report.setdefault("total_labs", len(labs))
+    report.setdefault("exported_files", 0)
+    report.setdefault("exported_clips", 0)
+    report.setdefault("skipped", defaultdict(int))
+    songs_seen = set()
+
+    for path in labs:
+        audio = path.with_suffix(".wav")
+        if not audio.is_file():
+            audio = next((p for p in path.parent.glob(path.stem + ".*") if p.suffix.lower() == ".wav"), None)
+        if audio is None or not audio.is_file():
+            report["skipped"]["missing_wav"] += 1
+            print(f"跳过 {path}：缺少同名 WAV", file=sys.stderr)
+            continue
+        wav_duration = _wav_duration_seconds(audio)
+        try:
+            morae = ja_lab_morae(path, max_duration=wav_duration)
+        except ValueError as exc:
+            report["skipped"]["invalid_lab"] += 1
+            print(f"跳过 {path}：{exc}", file=sys.stderr)
+            continue
+        if not morae:
+            report["skipped"]["empty_morae"] += 1
+            continue
+        rel = path.with_suffix("").relative_to(root).as_posix()
+        if song_map is not None:
+            if not song_map.get(rel):
+                raise ValueError(f"--lab-song-map is missing a song_id for {rel!r}")
+            song_id = song_map[rel]
+        else:
+            song_id = f"song:{canonical_ja_lab_song(path.stem)}"
+        phrases = list(group_words(morae, "ja"))
+        file_clips = 0
+        for index, (phrase, members) in enumerate(phrases):
+            prev_end = phrases[index - 1][0].end if index else 0.0
+            next_start = phrases[index + 1][0].start if index + 1 < len(phrases) else float("inf")
+            end_cap = min(next_start, wav_duration) if wav_duration is not None else next_start
+            start_s = max(0.0, prev_end, phrase.start - 0.15)
+            end_s = min(end_cap, phrase.end + 0.15)
+            if end_s <= start_s:
+                continue
+            file_clips += 1
+            yield Clip(audio, phrase.text, "ja", song_id, source, start_s, end_s,
+                       phrase, morae=members, singer_id=singer)
+        if file_clips:
+            songs_seen.add(song_id)
+            report["exported_files"] += 1
+            report["exported_clips"] += file_clips
+    report["unique_songs"] = len(songs_seen)
+
+
 def from_lab_dir(root, *, lang=None, lab_unit="line", tier=None, song_map=None):
+    if lab_unit == "mora":
+        yield from from_ja_lab_dir(root, source="lab", song_map=song_map)
+        return
     annotations = {}
     for path in sorted(root.rglob("*")):
         if path.suffix.lower() in {".lab", ".textgrid"} and path.is_file():
@@ -507,7 +649,8 @@ def split_with_adaptation(rows, val_ratio, seed, max_output_fraction):
 
 
 def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
-                 max_output_fraction=None, stratify_lang=False, workers=1, write_splits=True):
+                 max_output_fraction=None, stratify_lang=False, workers=1, write_splits=True,
+                 dedup_pcm=False, base_splits=None):
     groups = defaultdict(list)
     for clip in clips:
         groups[clip.audio].append(clip)
@@ -515,6 +658,7 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
     pcm_seen = set()
     duplicates = 0
     incomplete_morae = 0
+    skipped_clips = defaultdict(int)
     (out / "audio").mkdir(parents=True, exist_ok=True)
     for path, group, samples in decode_groups(groups, ffmpeg, workers):
         for clip in group:
@@ -524,21 +668,25 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
                 complete = tuple(mora for mora in clip.morae if mora.end <= end / RATE + 0.001)
                 incomplete_morae += len(clip.morae) - len(complete)
                 if not complete:
+                    skipped_clips["incomplete_morae"] += 1
                     continue
                 end = min(end, round(clip.morae[len(complete)].start * RATE))
                 phrase, _ = make_phrase(complete, clip.lang)
                 clip = replace(clip, text=phrase.text, truth=phrase, morae=complete)
             if no_voice_label(clip.text):
+                skipped_clips["no_voice"] += 1
                 continue
             try:
                 tokens = latin_tokens(clip.text, clip.lang, vocab)
             except ValueError as exc:
+                skipped_clips["token_error"] += 1
                 print(f"跳过 {path} ({clip.start:.2f}s)：{exc}", file=sys.stderr)
                 continue
             duration = (end - start) / RATE
             required = len(tokens) + sum(a == b for a, b in zip(tokens, tokens[1:]))
             # MMS_FA produces approximately one frame per 320 samples, with a 400 sample receptive field.
             if not tokens or not 0.4 <= duration <= 15 or required > (end - start - 400) // 320 + 1:
+                skipped_clips["duration_or_frames"] += 1
                 continue
             key = hashlib.sha256(repr((path.resolve(), start, end, clip.text, clip.lang)).encode()).hexdigest()[:24]
             relative = f"audio/{key}.wav"
@@ -547,6 +695,7 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
                    "source": clip.source}
             if clip.truth:
                 if not (start / RATE - 0.001 <= clip.truth.start < clip.truth.end <= end / RATE + 0.001):
+                    skipped_clips["truth_bounds"] += 1
                     continue
                 def boundary(interval):
                     return {"text": interval.text, "start_s": round(interval.start - start / RATE, 6),
@@ -569,7 +718,7 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
                 if clip.morae:
                     row["truth"]["morae"] = list(indexed(clip.morae))
             pcm = samples[start:end]
-            if stratify_lang:
+            if stratify_lang or dedup_pcm:
                 fingerprint = hashlib.sha256(pcm.tobytes()).digest()
                 if fingerprint in pcm_seen:
                     duplicates += 1
@@ -578,9 +727,14 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
             write_pcm(out / relative, pcm)
             rows.append(row)
     if incomplete_morae:
-        print(f"PJS 跳过 {incomplete_morae} 个超出 WAV 的末尾假名拍", flush=True)
-    if stratify_lang:
+        print(f"跳过 {incomplete_morae} 个超出 WAV 的末尾假名拍", flush=True)
+    if skipped_clips:
+        print(f"切片过滤统计：{dict(skipped_clips)}", flush=True)
+    if stratify_lang or dedup_pcm:
         print(f"排除 {duplicates} 条导出后波形完全相同的片段", flush=True)
+    if base_splits is not None:
+        train, val = split_against_base(rows, base_splits, val_ratio, seed)
+    elif stratify_lang:
         train, val = split_by_language_and_song(rows, val_ratio, seed)
     elif max_output_fraction is None:
         train, val = split_by_song(rows, val_ratio, seed)
@@ -590,6 +744,26 @@ def export_clips(clips, out, vocab, ffmpeg, val_ratio=0.2, seed=42, *,
         for name, subset in (("manifest", rows), ("train", train), ("val", val)):
             write_manifest(out / f"{name}.jsonl", subset)
     return train, val
+
+
+def split_against_base(rows, base_splits, val_ratio, seed):
+    """Route songs already in base_train/base_dev cleanly, reject benchmark hits, and split fresh songs."""
+    base_train, base_dev, benchmark = base_splits
+    bench_ids = {row["song_id"] for row in benchmark}
+    if any(row["song_id"] in bench_ids for row in rows):
+        hits = sorted({row["song_id"] for row in rows if row["song_id"] in bench_ids})
+        raise ValueError(f"new clips collide with protected benchmark song_ids: {hits}")
+    train_ids = {row["song_id"] for row in base_train}
+    dev_ids = {row["song_id"] for row in base_dev}
+    pinned_train = [row for row in rows if row["song_id"] in train_ids]
+    pinned_dev = [row for row in rows if row["song_id"] in dev_ids]
+    fresh = [row for row in rows if row["song_id"] not in train_ids and row["song_id"] not in dev_ids]
+    fresh_songs = {row["song_id"] for row in fresh}
+    if len(fresh_songs) >= 2:
+        fresh_train, fresh_dev = split_by_song(fresh, val_ratio, seed)
+    else:
+        fresh_train, fresh_dev = fresh, []
+    return pinned_train + fresh_train, pinned_dev + fresh_dev
 
 
 def assert_disjoint_song_splits(train, dev, test):
@@ -605,8 +779,11 @@ def assert_disjoint_song_splits(train, dev, test):
             raise ValueError(f"song_id overlap between {left} and {right}: {shared}")
 
 
-def protected_split_inputs(base, benchmark, out, dev_ratio, seed):
-    if out.resolve() in {base.resolve().parent, benchmark.resolve().parent}:
+def protected_split_inputs(base, benchmark, out, dev_ratio, seed, base_dev=None):
+    parents = {base.resolve().parent, benchmark.resolve().parent}
+    if base_dev is not None:
+        parents.add(base_dev.resolve().parent)
+    if out.resolve() in parents:
         raise ValueError("write protected splits to a new directory to preserve the original manifests")
     rows, held_out = read_manifest(base), read_manifest(benchmark)
     if not held_out or not all(row.get("truth") for row in held_out):
@@ -614,17 +791,20 @@ def protected_split_inputs(base, benchmark, out, dev_ratio, seed):
     protected_ids = {row["song_id"] for row in held_out}
     if protected_ids.intersection(row["song_id"] for row in rows):
         raise ValueError("base training and protected benchmark share song IDs")
-    train, val = split_by_language_and_song(rows, dev_ratio, seed)
-    assert_disjoint_song_splits(train, val, held_out)
-    return train, val, held_out
+    if base_dev is not None:
+        val = read_manifest(base_dev)
+    else:
+        rows, val = split_by_language_and_song(rows, dev_ratio, seed)
+    assert_disjoint_song_splits(rows, val, held_out)
+    return rows, val, held_out
 
 
 def merge_pjs_split(train, val, base_splits, out):
-    """Merge with a song-level development split of the old training set and lock test.jsonl."""
+    """Merge new train/dev rows with protected base splits and lock test.jsonl."""
     base_train, base_val, benchmark = base_splits
-    locked_ids = {row["song_id"] for row in base_train + base_val + benchmark}
-    if any(row["song_id"] in locked_ids for row in train + val):
-        raise ValueError("PJS song_id collides with the base or protected benchmark")
+    bench_ids = {row["song_id"] for row in benchmark}
+    if any(row["song_id"] in bench_ids for row in train + val):
+        raise ValueError("new song_id collides with the protected benchmark")
     # Also catch exact decoded PCM copied under a renamed WAV or song ID.
     def pcm_digest(path):
         import wave
@@ -652,8 +832,11 @@ def merge_pjs_split(train, val, base_splits, out):
     locked_test = list(portable(benchmark))
     assert_disjoint_song_splits(merged_train, merged_dev, locked_test)
 
-    write_manifest(out / "pjs_train.jsonl", train)
-    write_manifest(out / "pjs_val.jsonl", val)
+    pjs_train = [r for r in train if r.get("source") == "pjs" or str(r.get("song_id", "")).startswith("pjs:")]
+    pjs_val = [r for r in val if r.get("source") == "pjs" or str(r.get("song_id", "")).startswith("pjs:")]
+    if pjs_train or pjs_val:
+        write_manifest(out / "pjs_train.jsonl", pjs_train)
+        write_manifest(out / "pjs_val.jsonl", pjs_val)
     write_manifest(out / "train.jsonl", merged_train)
     write_manifest(out / "dev.jsonl", merged_dev)
     write_manifest(out / "val.jsonl", merged_dev)
@@ -670,7 +853,10 @@ def main(argv=None):
     parser.add_argument("--from-gtsinger", type=Path, help="GTSinger 三语原始目录")
     parser.add_argument("--from-pjs", type=Path, help="PJS_corpus_ver1.1 with song WAVs and HTK labels")
     parser.add_argument("--pjs-manual-labels", type=Path, help="override the detected pjs-manual-labels directory")
-    parser.add_argument("--base-train-manifest", type=Path, help="existing trilingual training split to mix with PJS")
+    parser.add_argument("--from-ja-lab", action="append", default=[],
+                        help="日语音素 .lab 目录或 SOURCE|SINGER_ID|DIR 规范（可多次传入）")
+    parser.add_argument("--base-train-manifest", type=Path, help="existing trilingual training split to preserve/merge")
+    parser.add_argument("--base-dev-manifest", type=Path, help="existing dev split corresponding to --base-train-manifest")
     parser.add_argument("--benchmark-manifest", type=Path, help="immutable held-out benchmark; never used for training or early stopping")
     parser.add_argument("--base-dev-ratio", type=float, default=0.15, help="held-out song proportion within base training")
     parser.add_argument("--exclude-blind-output", type=Path, help="只读本地 MV 标题，用于排除同曲语料")
@@ -681,25 +867,29 @@ def main(argv=None):
     parser.add_argument("--val-ratio", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--workers", type=int, default=1, help="并行重采样的 WAV 文件数")
+    parser.add_argument("--dedup-pcm", action="store_true", help="按 16kHz 导出波形指纹去重")
     parser.add_argument("--lab-lang", choices=["ja", "en", "zh"])
-    parser.add_argument("--lab-unit", choices=["line", "word"], default="line")
+    parser.add_argument("--lab-unit", choices=["line", "word", "mora"], default="line")
     parser.add_argument("--tier", help="TextGrid 歌词层名")
     parser.add_argument("--lab-song-map", type=Path,
                         help="JSON 对象：相对标注文件路径（去除扩展名）到原始 song_id，用于已分段语料")
     args = parser.parse_args(argv)
-    if not any((args.from_output, args.from_opencpop, args.from_lab_dir, args.from_nus48e, args.from_gtsinger, args.from_pjs)):
+    if not any((args.from_output, args.from_opencpop, args.from_lab_dir, args.from_nus48e,
+                args.from_gtsinger, args.from_pjs, args.from_ja_lab)):
         parser.error("至少指定一个数据来源")
     if args.pjs_manual_labels and not args.from_pjs:
         parser.error("--pjs-manual-labels requires --from-pjs")
+    if args.base_dev_manifest and not args.base_train_manifest:
+        parser.error("--base-dev-manifest requires --base-train-manifest")
     if bool(args.base_train_manifest) != bool(args.benchmark_manifest):
         parser.error("--base-train-manifest and --benchmark-manifest must be supplied together")
     base_splits = None
     if args.base_train_manifest:
-        if not args.from_pjs or any((args.from_output, args.from_opencpop, args.from_lab_dir,
-                                    args.from_nus48e, args.from_gtsinger, args.max_output_fraction is not None)):
-            parser.error("protected base-manifest merging requires PJS as the only new source")
+        if not (args.from_pjs or args.from_ja_lab) or any((args.from_output, args.from_opencpop, args.from_lab_dir,
+                                                          args.from_nus48e, args.from_gtsinger, args.max_output_fraction is not None)):
+            parser.error("protected base-manifest merging requires PJS and/or --from-ja-lab as the only new sources")
         base_splits = protected_split_inputs(args.base_train_manifest, args.benchmark_manifest, args.out_dir,
-                                             args.base_dev_ratio, args.seed)
+                                             args.base_dev_ratio, args.seed, base_dev=args.base_dev_manifest)
     if args.from_gtsinger and (args.from_output or args.max_output_fraction is not None):
         parser.error("GTSinger 三语导出只接收语料库，不能混入本地 output")
     if args.max_output_fraction is not None and not 0 <= args.max_output_fraction < 1:
@@ -723,6 +913,12 @@ def main(argv=None):
         clips.extend(from_gtsinger(args.from_gtsinger))
     if args.from_pjs:
         clips.extend(from_pjs(args.from_pjs, args.pjs_manual_labels))
+    ja_lab_reports = []
+    for spec in args.from_ja_lab:
+        source, singer_id, root = parse_ja_lab_spec(spec)
+        stats = {}
+        clips.extend(from_ja_lab_dir(root, source=source, singer_id=singer_id, stats=stats))
+        ja_lab_reports.append(stats)
     if args.exclude_blind_output:
         exclusions = blind_song_ids(args.exclude_blind_output)
         kept = [clip for clip in clips if clip.song_id not in exclusions]
@@ -736,10 +932,15 @@ def main(argv=None):
                 parser.error("--lab-song-map must be a JSON object with nonempty string values")
         clips.extend(from_lab_dir(args.from_lab_dir, lang=args.lab_lang, lab_unit=args.lab_unit,
                                   tier=args.tier, song_map=mapping))
+    for stats in ja_lab_reports:
+        skipped = dict(stats.get("skipped", {}))
+        print(f"[{stats['source']}] labs={stats['total_labs']} exported_files={stats['exported_files']} "
+              f"songs={stats.get('unique_songs', 0)} raw_clips={stats['exported_clips']} skipped={skipped}", flush=True)
     ffmpeg = require_tool("ffmpeg", "FFMPEG_BIN", "需要项目 bin 中的 ffmpeg 或 PATH。")
     train, val = export_clips(clips, args.out_dir, bundle.get_dict(star=None), ffmpeg, args.val_ratio, args.seed,
                               max_output_fraction=args.max_output_fraction, stratify_lang=bool(args.from_gtsinger),
-                              workers=args.workers, write_splits=base_splits is None)
+                              workers=args.workers, write_splits=base_splits is None,
+                              dedup_pcm=args.dedup_pcm, base_splits=base_splits)
     if base_splits is not None:
         train, val = merge_pjs_split(train, val, base_splits, args.out_dir)
     print(f"已导出 {len(train)} 条训练、{len(val)} 条验证样本 → {args.out_dir.resolve()}")

@@ -376,3 +376,140 @@ def test_train_save_every_epoch_and_dev_boundary_mae_selection_and_early_stop(tm
     assert best_payload["meta"]["validation"]["dev_boundary_mae_ms"] == 45.0
     assert last_payload["meta"]["epoch"] == 4
     assert last_payload["meta"]["validation"]["dev_boundary_mae_ms"] == 70.0
+
+
+def test_ja_lab_phonemes_glottal_markers_seconds_and_tail_clamp(tmp_path):
+    _, _, bundle = ja_ctc.load_backend()
+    vocab = bundle.get_dict(star=None)
+
+    # 1) 100ns ticks with GlottalStop, Edge, br, devoiced A/I/O/U, dy/ty/v/fy, kw/gw
+    tick_lab = tmp_path / "ticks.lab"
+    tick_lab.write_text(
+        "0 1000000 sil\n"
+        "1000000 1200000 GlottalStop\n"
+        "1200000 2200000 dy\n"
+        "2200000 3200000 u\n"
+        "3200000 3400000 Edge\n"
+        "3400000 4200000 ty\n"
+        "4200000 5200000 I\n"
+        "5200000 5500000 br\n"
+        "5500000 6300000 v\n"
+        "6300000 7300000 A\n"
+        "7300000 8100000 fy\n"
+        "8100000 9100000 O\n"
+        "9100000 9700000 k\n"
+        "9700000 10100000 w\n"
+        "10100000 11100000 U\n"
+        "11100000 12000000 pau\n",
+        encoding="utf8",
+    )
+    morae = exporter.ja_lab_morae(tick_lab, max_duration=1.15)
+    assert [m.text for m in morae] == ["でゅ", "てぃ", "ゔぁ", "ふょ", "く"]
+    assert morae[0] == exporter.Interval(0.12, 0.32, "でゅ")
+    assert morae[4] == exporter.Interval(0.91, 1.11, "く")
+    toks = exporter.latin_tokens("".join(m.text for m in morae), "ja", vocab)
+    assert "glottal" not in toks and "edge" not in toks and "br" not in toks
+    assert toks == "deyuteivafuyoku"
+
+    # 2) Decimal seconds format + trailing pau extending slightly past WAV duration (clamped, no error)
+    sec_lab = tmp_path / "secs.lab"
+    sec_lab.write_text(
+        "0.000 0.200 sil\n"
+        "0.200 0.350 g\n"
+        "0.350 0.450 w\n"
+        "0.450 0.700 a\n"
+        "0.700 2.500 pau\n",
+        encoding="utf8",
+    )
+    sec_morae = exporter.ja_lab_morae(sec_lab, max_duration=1.80)
+    assert sec_morae == [exporter.Interval(0.20, 0.70, "ぐぁ")]
+
+
+def test_ja_lab_dir_slices_vocal_span_without_stretching_long_tail_silence(tmp_path, monkeypatch):
+    # WAV is 20s long (simulating long trailing silence); voiced singing is only 0.5s..1.4s.
+    root = tmp_path / "db"
+    for name in ("akatombo", "furusato"):
+        song_dir = root / name
+        song_dir.mkdir(parents=True)
+        write_pcm(song_dir / f"{name}.wav", np.zeros(20 * exporter.RATE, dtype=np.int16))
+        (song_dir / f"{name}.lab").write_text(
+            "0 5000000 sil\n"
+            "5000000 6500000 k\n"
+            "6500000 9500000 a\n"
+            "9500000 11000000 n\n"
+            "11000000 14000000 a\n"
+            "14000000 205000000 pau\n",  # extends 0.5s past 20s WAV end
+            encoding="utf8",
+        )
+    clips = list(exporter.from_ja_lab_dir(root, source="oniku", singer_id="oniku:female01"))
+    assert len(clips) == 2
+    clip = clips[0]
+    assert clip.song_id == "song:akatonbo"
+    assert clip.singer_id == "oniku:female01"
+    assert clip.text == "かな"
+    assert clip.start == pytest.approx(0.35)
+    assert clip.end == pytest.approx(1.55)
+    assert clip.truth == exporter.Interval(0.5, 1.4, "かな")
+
+    _, _, bundle = ja_ctc.load_backend()
+    monkeypatch.setattr(exporter, "decode_audio", lambda ff, path: np.ones(20 * exporter.RATE, dtype=np.int16))
+    train, val = exporter.export_clips(clips, tmp_path / "out", bundle.get_dict(star=None), None, write_splits=False)
+    by_id = {row["song_id"]: row for row in train + val}
+    row = by_id["song:akatonbo"]
+    assert row["duration_s"] == pytest.approx(1.2)
+    assert row["truth"]["line"]["start_s"] == pytest.approx(0.15)
+    assert row["truth"]["line"]["end_s"] == pytest.approx(1.05)
+
+
+def test_ja_song_canonicalization_and_protected_merge_against_base(tmp_path):
+    # Cross-style (Ver2.0.2 / Normal / Soft) & cross-corpus deduplication
+    assert exporter.canonical_ja_lab_song("WAVE") == exporter.canonical_ja_lab_song("WAVE-3_normal")
+    assert exporter.canonical_ja_lab_song("WAVE") == exporter.canonical_ja_lab_song("WAVE+3_soft")
+    assert exporter.canonical_ja_lab_song("2018") == exporter.canonical_ja_lab_song("20186")
+    assert exporter.canonical_ja_lab_song("shootingstar") == exporter.canonical_ja_lab_song("shooting_star4")
+    assert exporter.canonical_ja_lab_song("akatombo") == exporter.canonical_ja_lab_song("akatonbo")
+    assert exporter.canonical_ja_lab_song("arupusu_itimanjaku") == exporter.canonical_ja_lab_song("arupusu_ichimanjaku")
+    assert exporter.canonical_ja_lab_song("arupusu_itimanjaku") == exporter.canonical_ja_lab_song("alps3030m")
+    assert exporter.canonical_ja_lab_song("hato_low") == exporter.canonical_ja_lab_song("hato")
+    assert exporter.canonical_ja_lab_song("my_grandfathers_clock_2_3") == "mygrandfathersclock"
+    assert exporter.canonical_ja_lab_song("dramatica_ritsu") == exporter.canonical_ja_lab_song("dramatica_teto")
+
+    # Protected split merge with base_dev_manifest + shared song pinned to base_train + benchmark collision check
+    base_dir = tmp_path / "base"
+    out_dir = tmp_path / "data_v5"
+    base_dir.mkdir()
+    out_dir.mkdir()
+    truth = {"line": {"start_s": 0.1, "end_s": 0.4, "text": "a"}}
+    for idx in range(4):
+        write_pcm(base_dir / f"{idx}.wav", np.full(8000, idx + 1))
+    base_train = base_dir / "train.jsonl"
+    base_dev = base_dir / "dev.jsonl"
+    bench = base_dir / "test.jsonl"
+    write_manifest(base_train, [
+        {"audio_path": "0.wav", "lang": "en", "song_id": "song:twinkletwinklelittlestar", "truth": truth},
+    ])
+    write_manifest(base_dev, [
+        {"audio_path": "1.wav", "lang": "ja", "song_id": "song:baseonlydev", "truth": truth},
+    ])
+    write_manifest(bench, [
+        {"audio_path": "2.wav", "lang": "ja", "song_id": "song:lockedtest", "truth": truth},
+    ])
+
+    partitions = exporter.protected_split_inputs(base_train, bench, out_dir, 0.15, 42, base_dev=base_dev)
+    shared = {"audio_path": "s.wav", "lang": "ja", "song_id": "song:twinkletwinklelittlestar", "truth": truth}
+    fresh_a = {"audio_path": "fa.wav", "lang": "ja", "song_id": "song:akatonbo", "truth": truth}
+    fresh_b = {"audio_path": "fb.wav", "lang": "ja", "song_id": "song:furusato", "truth": truth}
+    new_train, new_dev = exporter.split_against_base([shared, fresh_a, fresh_b], partitions, 0.5, 42)
+    assert any(r["song_id"] == "song:twinkletwinklelittlestar" for r in new_train)
+    assert all(r["song_id"] != "song:twinkletwinklelittlestar" for r in new_dev)
+
+    with pytest.raises(ValueError, match="protected benchmark"):
+        exporter.split_against_base([{"song_id": "song:lockedtest"}], partitions, 0.5, 42)
+
+    for fn, val in (("s.wav", 10), ("fa.wav", 11), ("fb.wav", 12)):
+        write_pcm(out_dir / fn, np.full(8000, val))
+    merged_train, merged_dev = exporter.merge_pjs_split(new_train, new_dev, partitions, out_dir)
+    merged_test = exporter.read_manifest(out_dir / "test.jsonl")
+    exporter.assert_disjoint_song_splits(merged_train, merged_dev, merged_test)
+    assert not (out_dir / "pjs_train.jsonl").exists()
+
