@@ -4082,7 +4082,7 @@ def resolve_subtitle_mode(requested: str, entries):
     return requested, "按请求模式运行"
 
 
-DEFAULT_ALIGNER_CKPT = PROJECT_ROOT / "models" / "song-mms-v3.5.pt"
+DEFAULT_ALIGNER_CKPT = PROJECT_ROOT / "models" / "song-mms-v4.pt"
 
 
 def resolve_aligner_checkpoint(requested=None):
@@ -4090,6 +4090,7 @@ def resolve_aligner_checkpoint(requested=None):
         return None
     if not requested:
         for candidate in (DEFAULT_ALIGNER_CKPT,
+                          DEFAULT_ALIGNER_CKPT.with_name("song-mms-v3.5.pt"),
                           DEFAULT_ALIGNER_CKPT.with_name("song-mms-v3.pt"),
                           DEFAULT_ALIGNER_CKPT.with_name("song-mms-v2.pt")):
             if candidate.is_file():
@@ -4773,7 +4774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-separate-vocals", dest="separate_vocals", action="store_false",
                    help="跳过 ASR 前的 Demucs 人声分离")
     p.add_argument("--asr-model", default="medium", help="Whisper 模型：tiny/base/small/medium/large-v3")
-    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v3.5、v3、v2；baseline 使用原版）")
+    p.add_argument("--aligner-ckpt", type=Path, help="微调 .pt 权重（默认依次尝试 v4、v3.5、v3、v2；baseline 使用原版）")
     p.add_argument("--echo-gate-db", type=echo_gate_db_arg, help="双头模型尾音 RMS 相对门限（默认 -12 dB）")
     p.add_argument("--asr-device", choices=["auto", "cpu"], default="auto", help="auto=有 CUDA 用 GPU")
     p.add_argument("--language", default="", help="歌词语言（如 ja/zh/en），留空自动检测")

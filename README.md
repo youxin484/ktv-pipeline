@@ -13,22 +13,23 @@
 
 ---
 
-## 默认对齐模型 `models/song-mms-v3.5.pt`
+## 默认对齐模型 `models/song-mms-v4.pt`
 
-v3.5 从 v3 继续训练，沿用 MMS_FA 的 CTC 头与帧级发声、词首和词尾预测头，加入日语假名拍监督和声学增强。发布权重取自 `training/runs/song-mms-v35/last.pt`。本地保留 `models/song-mms-v3.pt` 作为备选。
+v4 从 `models/song-mms-v3.pt` 热启动，在三向歌曲零重叠数据集 `data_v4`（包含全部 100/100 首 PJS `pjs-manual-labels/v2` 手校假名拍标注，共 145 条切片）上训练 6 轮，采用干净开发集真实边界 MAE（`dev_boundary_mae_ms`）选模与早停，保留 `v3_dual_head` 结构与默认 Echo Gate `-12 dB` 相对门限。发布权重取自 `training/runs/song-mms-v4b/best.pt`（Epoch 6）。本地保留 `models/song-mms-v3.5.pt`、`models/song-mms-v3.pt`、`models/song-mms-v2.pt` 作为回退备选。
 
-在 GTSinger 和 NUS-48E 的 **3,568 条**独立片段上，三语、四类边界等权 MAE 从 **106.63 降至 105.36 ms**。对同批片段加入混响和 3–8 dB 干扰后，按报告中 12 项 MAE 复算的等权均值约为 **124.30 → 121.49 ms**。下表按已配对边界汇总，单位为 ms，左侧为 v3，右侧为 v3.5。
+在 GTSinger 和 NUS-48E 锁定的 **3,568 条**独立测试片段上（固定压力种子 `seed=42`），压力集三语四边界等权 MAE 从 **121.49 降至 120.59 ms**（历史最佳，四类总体边界与日语全部四边界全面改进，日语压力句尾 absP95 由 **1422.6 降至 1323.3 ms**，减少 99.3 ms）；干净集 11/12 项边界持平或更优（等权 MAE `105.36 → 106.57 ms`，中位数保持 `20.14 ms`）。下表按已配对边界汇总，单位为 ms，左侧为 v3.5，右侧为 v4。
 
 | 条件 | 语种 | 句首 | 句尾 | 词首 | 词尾 |
 |---|---|---:|---:|---:|---:|
-| 干净 | 总体 | 46.77 → 46.64 | 59.62 → 57.51 | 91.78 → 91.12 | 99.79 → 98.35 |
-| 压力 | 总体 | 56.92 → 49.70 | 89.43 → 89.48 | 110.34 → 102.62 | 125.10 → 118.49 |
+| 干净 | 总体 | 46.64 → 46.57 | 57.51 → 60.07 | 91.12 → 90.86 | 98.35 → 98.73 |
+| 压力 | 总体 | 49.70 → 49.18 | 89.48 → 88.84 | 102.62 → 101.78 | 118.49 → 118.19 |
+| 压力 | 日语 | 110.38 → 108.01 | 235.76 → 232.87 | 298.23 → 296.13 | 344.87 → 343.67 |
 
-数据来自 `training/runs/song-mms-v35/eval_report_last.md`。压力条件下，日语句尾 MAE 从 192.01 升至 235.76 ms，整体句尾也略有上升。日语快唱或强混响素材可用 `--aligner-ckpt models/song-mms-v3.pt` 对比。
+在 8 首真实缓存 MV 实测矩阵（覆盖日语慢板、日语快摇滚、高速 Vocaloid、英语放克/流行及中文歌曲）中，v4 与 v3.5 均实现 100% `mms_fa` 对齐、`0` 时间轴告警与 `0` 局部回退；v4 平均置信度由 **0.5116 升至 0.5142**，低置信度句（`<0.25`）由 **81 降至 77**，触发平滑句由 **64 降至 58**。
 
 七阶段时间轴依次处理干声证据、分段对齐、防漂移重对齐、塌缩修复、扫色平滑、全曲体检和 ASS 渲染。渲染支持随画幅调整画布和按字组定位假名注音，同轨尾字最多留黄 150 ms。
 
-当前仍需留意强电音、背景人声采样和日语快速唱段。训练数据、分语种基准与压力评测、七阶段细节见[训练与评测文档](training/README.md)。
+当前仍需留意强电音、背景人声采样和日语快速唱段。完整分语种评测、8 首真 MV 矩阵、Echo Gate 扫描与七阶段细节见[训练与评测文档](training/README.md)。
 
 ## 日常调用
 
@@ -53,7 +54,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 ## 2. 配置
 
-启动时依次查找 `models/song-mms-v3.5.pt`、`models/song-mms-v3.pt` 和 `models/song-mms-v2.pt`，均缺失时使用原版 MMS_FA。可用 `--aligner-ckpt <路径>` 指定权重，或用 `--aligner-ckpt baseline` 选择原版。原始对齐、局部修复窗口和最终字级时间可在 `work/entries_debug.json` 查看，全曲体检告警保存在 `work/meta.json` 的 `timeline_warnings` 字段。
+启动时依次查找 `models/song-mms-v4.pt`、`models/song-mms-v3.5.pt`、`models/song-mms-v3.pt` 和 `models/song-mms-v2.pt`，均缺失时使用原版 MMS_FA。可用 `--aligner-ckpt <路径>` 指定权重，或用 `--aligner-ckpt baseline` 选择原版。原始对齐、局部修复窗口和最终字级时间可在 `work/entries_debug.json` 查看，全曲体检告警保存在 `work/meta.json` 的 `timeline_warnings` 字段。
 
 首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 

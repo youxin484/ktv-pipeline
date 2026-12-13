@@ -110,7 +110,7 @@ else:
 
 model = ktv.resolve_aligner_checkpoint()
 if model is None:
-    errors.append("Missing models/song-mms-v3.5.pt and both fallbacks (v3, v2).")
+    errors.append("Missing models/song-mms-v4.pt and all fallbacks (v3.5, v3, v2).")
 elif model.stat().st_size == 0:
     errors.append(f"Empty checkpoint: {model.name}.")
 else:

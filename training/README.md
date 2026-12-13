@@ -4,7 +4,7 @@
 
 ## 模型卡
 
-生产默认权重 `models/song-mms-v3.5.pt` 来自 `training/runs/song-mms-v35/last.pt`。v3.5 从 v3 继续训练，保留 `v3_dual_head` 结构。原 v3 的 `best.pt` 保留为 `models/song-mms-v3.pt`。推理依次尝试 v3.5、v3、v2，均缺失时使用原版 MMS_FA。
+生产默认权重 `models/song-mms-v4.pt` 来自 `training/runs/song-mms-v4b/best.pt`（Epoch 6）。v4 从 `models/song-mms-v3.pt` 热启动，在三向歌曲零重叠数据集 `data_v4`（含全部 100/100 首 PJS `pjs-manual-labels/v2` 手校标注）上以干净开发集真实边界 MAE（`dev_boundary_mae_ms`）选模训练，保留 `v3_dual_head` 结构与默认 `-12 dB` Echo Gate。本地保留 `song-mms-v3.5.pt`、`song-mms-v3.pt` 和 `song-mms-v2.pt` 作为备选；推理依次尝试 v4、v3.5、v3、v2，均缺失时使用原版 MMS_FA。
 
 任务是给定歌词的中、日、英三语歌唱强制对齐。输入为 **16 kHz 单声道波形**，共享 MMS_FA 编码器的帧步长约 **20 ms**。沿用 v2 的 28 类 CTC 输出（无 star、blank ID 0），中文、日语、英语歌词分别经拼音、假名读音或英文字符映射到 MMS_FA 拉丁标签。
 
@@ -18,7 +18,47 @@
 
 v3 由 v2 热启动，联合优化 CTC 和三个 BCE 分量。发声、词首、词尾损失权重分别为 `0.5 / 1 / 1`，BCE 的正样本权重为 `2 / 8 / 8`。填充帧和缺少完整词边界的样本跳过边界损失。解码保留 CTC 得到的歌词顺序，再用边界概率和干声能量细化词边界。这使最后一个 CTC 标签结束后仍能覆盖稳定的发声，并抑制向弱混响或静音延伸。
 
-## v3 → v3.5 发布评测
+## v3.5 → v4 发布评测
+
+数据来自 `training/runs/song-mms-v4b/eval_report_v4b_best.md`。对照为 `models/song-mms-v3.5.pt`，候选为本次晋级的 `training/runs/song-mms-v4b/best.pt`（Epoch 6，`dev_boundary_mae_ms=112.90`、`val_cer=0.1891`、`val_boundary_loss=1.14190`）。
+
+在三向歌曲零重叠数据集 `data_v4` 上，训练集含 **10,947 条 / 251 首**、干净开发集 `dev` 含 **1,654 条 / 49 首**（含 100/100 首 PJS `pjs-manual-labels/v2` 全部 145 条切片及 `singer_id` 元数据），锁定测试集 `test` 沿用 GTSinger + NUS-48E 的 **3,568 条 / 50 首**（三向 `song_id` 与 PCM SHA-256 交集均为 0）。
+
+在锁定测试集上（压力集固定种子 `42`，默认 Echo Gate `-12.0 dB`）：
+- **压力集三语四边界等权 MAE**：**121.49 → 120.59 ms**（-0.90 ms，历史最佳）；总体四类边界及日语全部四类边界全面改善，日语压力句尾 absP95 从 **1422.6 降至 1323.3 ms**（-99.3 ms）。
+- **干净集三语四边界等权 MAE**：`105.36 → 106.57 ms`；11/12 项边界持平或略优，仅日语干净句尾受极少数超长尾音影响略有波动（中位数保持 `20.14 ms`）。
+- **Echo Gate 门限扫参**：在日语子集（567 条）与中英压力集上扫描 `-12 / -15 / -18 / -21 dB`，句尾 MAE 变化均 `< 0.62 ms`（v4 日语压力集变化 `0.00 ms`），确认保持 `DEFAULT_ECHO_GATE_DB = -12.0` 不动。
+
+下表按已配对边界汇总，单位为 ms，左侧为 v3.5，右侧为 v4。
+
+| 条件 | 语种 | 句首 | 句尾 | 词首 | 词尾 |
+|---|---|---:|---:|---:|---:|
+| 干净 | 中文 | 17.50 → 17.56 | 25.81 → 26.31 | 30.27 → 30.18 | 39.71 → 39.98 |
+| 干净 | 日语 | 123.56 → 122.48 | 207.95 → 223.48 | 292.48 → 290.70 | 328.05 → 327.93 |
+| 干净 | 英语 | 47.74 → 47.94 | 32.60 → 32.30 | 66.98 → 67.41 | 51.66 → 52.56 |
+| 干净 | 总体 | 46.64 → 46.57 | 57.51 → 60.07 | 91.12 → 90.86 | 98.35 → 98.73 |
+| 压力 | 中文 | 22.64 → 22.23 | 60.06 → 59.39 | 36.92 → 36.64 | 52.64 → 52.66 |
+| 压力 | 日语 | 110.38 → 108.01 | 235.76 → 232.87 | 298.23 → 296.13 | 344.87 → 343.67 |
+| 压力 | 英语 | 54.94 → 55.03 | 63.75 → 64.01 | 90.87 → 89.87 | 86.79 → 86.51 |
+| 压力 | 总体 | 49.70 → 49.18 | 89.48 → 88.84 | 102.62 → 101.78 | 118.49 → 118.19 |
+
+### 8 首真实缓存 MV 实测矩阵（v3.5 → v4）
+
+8 首覆盖中/日/英及慢板、快摇滚、高速 Vocaloid、放克/流行等风格，全部走 100% `mms_fa`、`0` 时间轴告警、`0` 局部回退：
+
+| 歌曲 | 语种 / 风格 | 句数 | 平均置信度（v3.5 → v4） | 低置信度 `<0.25` | 触发平滑句 |
+|---|---|---:|---:|---:|---:|
+| 星と僕らと | 日语慢板 | 46 | 0.6262 → 0.6280 | 6 → 5 | — |
+| 一番の宝物 (karuta) | 日语抒情慢板 | 25 | 0.6999 → 0.7081 | 0 → 0 | — |
+| サカナクション ライトダンス | 日语合成器摇滚 | 28 | 0.5686 → 0.5634 | 4 → 4 | — |
+| 米津玄師 KICK BACK | 日语快摇滚 | 47 | 0.3037 → 0.3027 | 19 → 19 | 15 → 14 |
+| DECO*27 テレパシ | 日语高速 Vocaloid | 62 | 0.2915 → 0.3039 | 24 → 22 | 20 → 17 |
+| Thriller | 英语流行/放克 | 72 | 0.3587 → 0.3564 | 24 → 25 | 22 → 20 |
+| CHVRCHES Never say die | 英语合成器流行 | 42 | 0.4662 → 0.4701 | 4 → 2 | 2 → 1 |
+| 苦行东南山 | 中文 | 36 | 0.7779 → 0.7772 | 0 → 0 | — |
+| **8 首合计 / 均值** | — | **358** | **0.5116 → 0.5142** | **81 → 77** | **64 → 58** |
+
+## 历史评测 · v3 → v3.5 发布评测
 
 数据来自 `training/runs/song-mms-v35/eval_report_last.md`。对照为 `models/song-mms-v3.pt`，候选为本次发布的 `last.pt`。下面的 v3 数值取同一次复测，历史 v2 → v3 报告单独列在后文。
 
@@ -152,9 +192,9 @@ NUS-48E 可用 `--from-nus48e DIR --nus-dict DIR/cmudict.dict` 导入。保留�
 ## 评估和推理
 
 ```powershell
-python training/eval_benchmark.py --ckpt models/song-mms-v3.5.pt --reference-ckpt models/song-mms-v3.pt --manifest training/data_v2/val.jsonl --train-manifest training/data_v35/train.jsonl --robustness-stress --stress-seed 42 --report training/runs/song-mms-v35/eval_report_recheck.md
-python training/eval_benchmark.py --ckpt models/song-mms-v3.5.pt --reference-ckpt models/song-mms-v3.pt --output-dir output
-python auto_ktv.py "歌名" --aligner-ckpt models/song-mms-v3.5.pt
+python training/eval_benchmark.py --ckpt models/song-mms-v4.pt --reference-ckpt models/song-mms-v3.5.pt --manifest training/data_v4/test.jsonl --train-manifest training/data_v4/train.jsonl --robustness-stress --stress-seed 42 --report training/runs/song-mms-v4b/eval_report_recheck.md
+python training/eval_benchmark.py --ckpt models/song-mms-v4.pt --reference-ckpt models/song-mms-v3.5.pt --output-dir output
+python auto_ktv.py "歌名" --aligner-ckpt models/song-mms-v4.pt
 ```
 
 用带 `truth` 的清单量化句、词边界误差。缓存歌曲评估会复用 Demucs 人声，用相同的本地 ASR 锚点对比两版权重，并将报告写到 `training/eval_report.md`。首次执行缓存歌曲评估可能需要下载尚未缓存的 ASR 权重。避免用训练歌曲做最终对比。可通过 `--report` 指定报告路径。

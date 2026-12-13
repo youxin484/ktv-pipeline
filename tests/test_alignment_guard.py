@@ -196,11 +196,12 @@ def test_asr_japanese_readings_ignore_unmatched_tokens_without_losing_offsets():
     ]
 
 
-def test_default_checkpoint_prefers_installed_v35(tmp_path, monkeypatch):
+def test_default_checkpoint_prefers_installed_v4(tmp_path, monkeypatch):
     v2 = tmp_path / "song-mms-v2.pt"
     v3 = tmp_path / "song-mms-v3.pt"
     v35 = tmp_path / "song-mms-v3.5.pt"
-    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", v35)
+    v4 = tmp_path / "song-mms-v4.pt"
+    monkeypatch.setattr(ktv, "DEFAULT_ALIGNER_CKPT", v4)
     assert ktv.resolve_aligner_checkpoint() is None
     v2.touch()
     assert ktv.resolve_aligner_checkpoint() == v2
@@ -208,6 +209,9 @@ def test_default_checkpoint_prefers_installed_v35(tmp_path, monkeypatch):
     assert ktv.resolve_aligner_checkpoint() == v3
     v35.touch()
     assert ktv.resolve_aligner_checkpoint() == v35
+    v4.touch()
+    assert ktv.resolve_aligner_checkpoint() == v4
+    assert ktv.resolve_aligner_checkpoint(v35) == v35
     assert ktv.resolve_aligner_checkpoint(v3) == v3
     assert ktv.resolve_aligner_checkpoint(v2) == v2
     assert ktv.resolve_aligner_checkpoint("baseline") is None
