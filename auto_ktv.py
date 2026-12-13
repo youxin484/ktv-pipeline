@@ -373,7 +373,13 @@ def _run_song(song: str, args) -> dict:
     }
 
     # ---- 统一命名：{安全歌名}_KTV.mp4 / {安全歌名}_cover.jpg
-    title = sanitize_title(base_meta.get("title") or song)
+    raw_bili_title = str(base_meta.get("title") or "").strip()
+    if gen and gen.get("title"):
+        title = kp.normalize_title(sanitize_title(gen["title"], 60), song, language=args.language or "")
+    elif raw_bili_title:
+        title = raw_bili_title[:80]
+    else:
+        title = kp.default_meta(song, source_url or summary.get("source") or "", language=args.language or "")["title"]
     display = args.title_hint or song
     stem = safe_name(sanitize_title(display) or song, 60)
     final_mp4 = Path(summary["output"]).with_name("%s_KTV.mp4" % stem)

@@ -310,3 +310,105 @@ def test_manual_upload_also_respects_channel_dedup(monkeypatch, tmp_path):
     assert res["upload"]["upload_status"] == "skipped_duplicate"
     assert res["upload"]["duplicate_bvid"] == "BV1eYC2zEEr5"
     assert len(calls) == 0
+
+
+def test_offline_default_bili_title_templates_tags_and_80char_cap(monkeypatch, tmp_path):
+    # 1) 日语有歌手 / 无歌手
+    ja_with_artist = kp.default_meta("米津玄師 - KICK BACK", "https://youtu.be/M2cckDmNLMI", language="ja")
+    assert ja_with_artist["title"] == "【KTV字幕】KICK BACK - 米津玄師（逐字扫色·假名注音）"
+    assert {"KTV字幕", "逐字歌词", "卡拉OK", "MV", "日文歌", "米津玄師"}.issubset(set(ja_with_artist["tags"]))
+
+    ja_no_artist = kp.default_meta("ビビデバ", "", language="ja")
+    assert ja_no_artist["title"] == "【KTV字幕】ビビデバ（逐字扫色·假名注音）"
+    assert " - " not in ja_no_artist["title"]
+
+    # 2) 中文有歌手 / 无歌手
+    zh_with_artist = kp.default_meta("周杰伦 - 晴天", "", language="zh")
+    assert zh_with_artist["title"] == "【KTV字幕】晴天 - 周杰伦（逐字扫色）"
+    assert {"KTV字幕", "逐字歌词", "卡拉OK", "MV", "中文歌", "周杰伦"}.issubset(set(zh_with_artist["tags"]))
+
+    zh_no_artist = kp.default_meta("晴天", "", language="zh")
+    assert zh_no_artist["title"] == "【KTV字幕】晴天（逐字扫色）"
+    assert " - " not in zh_no_artist["title"]
+
+    # 3) 英文（含通过视频标题/频道补全歌手）与无歌手
+    en_from_video = kp.default_meta(
+        "Thriller", "https://youtu.be/sOnqjkJTMaA", language="en",
+        video_title="Thriller (2003 Edit)", video_channel="Michael Jackson",
+    )
+    assert en_from_video["title"] == "【KTV字幕】Thriller - Michael Jackson（逐字扫色）"
+    assert {"KTV字幕", "逐字歌词", "卡拉OK", "MV", "英文歌", "Michael Jackson"}.issubset(set(en_from_video["tags"]))
+
+    en_no_artist = kp.default_meta("Man in the Mirror", "", language="en")
+    assert en_no_artist["title"] == "【KTV字幕】Man in the Mirror（逐字扫色）"
+    assert " - " not in en_no_artist["title"]
+
+    # 4) 超长 80 字截断：保留前后缀完整且总长 <= 80
+    long_track = "这是一个非常非常非常长到超出常规长度的测试歌曲主标题" * 3
+    long_artist = "超级无敌特别长的联合演唱艺术家组合名字" * 2
+    for lang, expected_suffix in [("ja", "（逐字扫色·假名注音）"), ("zh", "（逐字扫色）"), ("en", "（逐字扫色）")]:
+        t_both = kp.format_offline_bili_title(long_track, long_artist, language=lang)
+        assert len(t_both) <= 80
+        assert t_both.startswith("【KTV字幕】") and t_both.endswith(expected_suffix)
+        t_only = kp.format_offline_bili_title(long_track, "", language=lang)
+        assert len(t_only) <= 80
+        assert t_only.startswith("【KTV字幕】") and t_only.endswith(expected_suffix)
+        assert " - " not in t_only
+
+    # 5) 标签去重、数量 <= 10、单项长度 <= 20
+    tags = kp.default_offline_tags(language="ja", artist=long_artist, track=long_track)
+    assert len(tags) <= 10
+    assert len(tags) == len({t.casefold() for t in tags})
+    assert all(1 <= len(t) <= 20 for t in tags)
+
+    # 6) auto_ktv 离线模式保留【KTV字幕】完整模板，不破坏 MP4 文件名
+    lp, _ = _stub_run_song_env(
+        monkeypatch, tmp_path / "title_keep",
+        summary_overrides={"bilibili_meta": ja_with_artist},
+    )
+    args = auto_ktv.build_parser().parse_args([
+        "米津玄師 - KICK BACK", "--offline-text",
+        "--outdir", str(tmp_path / "title_keep" / "out"),
+        "--cache-downloads", str(tmp_path / "title_keep" / "dl"),
+        "--bili-ledger", str(lp),
+    ])
+    out = auto_ktv.run_song("米津玄師 - KICK BACK", args)
+    assert out["title"] == "【KTV字幕】KICK BACK - 米津玄師（逐字扫色·假名注音）"
+    assert Path(out["output"]).name.endswith("_KTV.mp4")
+
+
+def test_bili_dedup_cross_format_new_and_old_titles():
+    old_items = [
+        {"bvid": "BV1eYC2zEEr5", "title": "ビビデバ 逐字扫色字幕", "song_key": bili_dedup.normalize_song_key("ビビデバ 逐字扫色字幕")},
+        {"bvid": "BV1YqC2z1EeR", "title": "Man in the Mirror 逐字扫色字幕", "song_key": bili_dedup.normalize_song_key("Man in the Mirror 逐字扫色字幕")},
+        {"bvid": "BV1RdCLzwER7", "title": "米津玄師 Lemon｜逐字扫色 KTV 字幕（汉字注音）", "song_key": bili_dedup.normalize_song_key("米津玄師 Lemon｜逐字扫色 KTV 字幕（汉字注音）")},
+        {"bvid": "BV1LdCLzAEry", "title": "周杰倫 晴天｜逐字扫色 KTV 字幕（汉字注音）", "song_key": bili_dedup.normalize_song_key("周杰倫 晴天｜逐字扫色 KTV 字幕（汉字注音）")},
+        {"bvid": "BV1yZCqz3ESF", "title": "残酷な天使のテーゼ 高橋洋子 逐字扫色字幕", "song_key": bili_dedup.normalize_song_key("残酷な天使のテーゼ 高橋洋子 逐字扫色字幕")},
+        {"bvid": "BV1old123456", "title": "Michael Jackson - Thriller | KTV逐字扫色字幕", "song_key": bili_dedup.normalize_song_key("Michael Jackson - Thriller | KTV逐字扫色字幕")},
+    ]
+    old_ledger = {"channel_items": old_items, "local_uploads": []}
+
+    new_titles_expect_bvid = [
+        ("【KTV字幕】ビビデバ（逐字扫色·假名注音）", "BV1eYC2zEEr5"),
+        ("【KTV字幕】Man in the Mirror（逐字扫色）", "BV1YqC2z1EeR"),
+        ("【KTV字幕】Lemon - 米津玄師（逐字扫色·假名注音）", "BV1RdCLzwER7"),
+        ("【KTV字幕】晴天 - 周杰倫（逐字扫色）", "BV1LdCLzAEry"),
+        ("【KTV字幕】残酷な天使のテーゼ - 高橋洋子（逐字扫色·假名注音）", "BV1yZCqz3ESF"),
+        ("【KTV字幕】Thriller - Michael Jackson（逐字扫色）", "BV1old123456"),
+    ]
+    for new_title, expected_bvid in new_titles_expect_bvid:
+        dup = bili_dedup.find_duplicate(old_ledger, song="", title=new_title, source_url="")
+        assert dup is not None and dup["bvid"] == expected_bvid, f"failed matching {new_title}"
+
+    # 反向：台账存新格式标题，旧格式/纯歌名请求同样命中判重
+    new_ledger = {
+        "channel_items": [
+            {"bvid": bv, "title": nt, "song_key": bili_dedup.normalize_song_key(nt)}
+            for nt, bv in new_titles_expect_bvid
+        ],
+        "local_uploads": [],
+    }
+    for old_item in old_items:
+        dup = bili_dedup.find_duplicate(new_ledger, song="", title=old_item["title"], source_url="")
+        assert dup is not None and dup["bvid"] == old_item["bvid"], f"reverse match failed for {old_item['title']}"
+

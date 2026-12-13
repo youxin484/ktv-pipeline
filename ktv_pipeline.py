@@ -3130,6 +3130,8 @@ def pick_lrc_text(song, duration, asr_text, cache_path, min_score=0.45, *, langu
         return None, None
     score, it, lines, stats, _ = best
     data = {"song": song, "language": language, "source": "%s/%s" % (it.get("id"), (it.get("trackName") or "")[:40]),
+            "artist": str(it.get("artistName") or "").strip(),
+            "track": str(it.get("trackName") or "").strip(),
             "score": round(score, 3), "lines": lines, "selection_version": LYRIC_SELECTION_VERSION,
             "selection": stats, "lrc_starts": lrc_starts_for_lines(lines, it.get("synced_rows", []))}
     try:
@@ -3190,23 +3192,173 @@ def read_manual_lyrics(path):
     return clean
 
 
-def normalize_title(title: str, song: str = "") -> str:
-    """标题里必须出现「KTV字幕」关键词（B 站搜索/分区识别都吃这个），缺失就补在末尾。"""
+_BILI_TITLE_PREFIX = "【KTV字幕】"
+_BILI_TITLE_SUFFIX_JA = "（逐字扫色·假名注音）"
+_BILI_TITLE_SUFFIX_DEFAULT = "（逐字扫色）"
+_BILI_TITLE_MAX_LEN = 80
+_BILI_TAG_MAX_COUNT = 10
+_BILI_TAG_MAX_LEN = 20
+
+
+def _clean_bili_piece(text: str) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    s = re.sub(r"^\s*[【\[\(（]\s*KTV[^】\]\)）]*[】\]\)）]\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*[|｜]\s*(?:KTV|逐字|扫色|字幕).*$", "", s, flags=re.I)
+    s = re.sub(r"\s*[（(]\s*逐字扫色[^）)]*[）)]\s*$", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" -–—|｜/·,，。")
+    return s
+
+
+def resolve_song_title_artist(
+    song: str,
+    *,
+    video_title: str = "",
+    video_channel: str = "",
+    lrc_meta: dict | None = None,
+) -> tuple[str, str]:
+    """Resolve clean (track, artist) pair for Bilibili metadata without LLM calls."""
+    exp_artist, exp_track = parse_explicit_artist_track(song)
+    track = _clean_bili_piece(exp_track)
+    artist = _clean_bili_piece(exp_artist)
+
+    if not track or not artist:
+        if video_title or video_channel:
+            vt_artist, vt_track = parse_artist_track_from_title(video_title, song=song, channel=video_channel)
+            if not artist and vt_artist:
+                artist = _clean_bili_piece(vt_artist)
+            if not track and vt_track:
+                track = _clean_bili_piece(vt_track)
+
+    if (not track or not artist) and isinstance(lrc_meta, dict):
+        lrc_artist = _clean_bili_piece(lrc_meta.get("artist") or "")
+        lrc_track = _clean_bili_piece(lrc_meta.get("track") or "")
+        if not artist and lrc_artist:
+            artist = lrc_artist
+        if not track and lrc_track:
+            track = lrc_track
+
+    if not track:
+        track = _clean_bili_piece(_strip_title_noise(song) or song)
+    if artist and track and _norm_song(artist) == _norm_song(track):
+        artist = ""
+    return track or "KTV", artist
+
+
+def format_offline_bili_title(
+    track: str,
+    artist: str = "",
+    *,
+    language: str = "",
+    max_len: int = _BILI_TITLE_MAX_LEN,
+) -> str:
+    """Format offline Bilibili title within 80 chars, keeping prefix and suffix intact."""
+    lang = language_code(language) if language else ""
+    prefix = _BILI_TITLE_PREFIX
+    suffix = _BILI_TITLE_SUFFIX_JA if lang == "ja" else _BILI_TITLE_SUFFIX_DEFAULT
+    clean_track = _clean_bili_piece(track) or "KTV"
+    clean_artist = _clean_bili_piece(artist)
+    if clean_artist and _norm_song(clean_artist) == _norm_song(clean_track):
+        clean_artist = ""
+
+    budget = max(1, int(max_len) - len(prefix) - len(suffix))
+    sep = " - "
+
+    if clean_artist:
+        body = f"{clean_track}{sep}{clean_artist}"
+        if len(body) > budget:
+            avail = max(1, budget - len(sep))
+            if avail <= 2:
+                body = clean_track[:budget].rstrip(" -–—/｜|·,，") or clean_track[:budget]
+            else:
+                if len(clean_artist) <= avail // 3:
+                    t_part = clean_track[: avail - len(clean_artist)].rstrip(" -–—/｜|·,，")
+                    a_part = clean_artist
+                elif len(clean_track) <= (avail * 2) // 3:
+                    t_part = clean_track
+                    a_part = clean_artist[: avail - len(clean_track)].rstrip(" -–—/｜|·,，")
+                else:
+                    t_cap = max(1, (avail * 2) // 3)
+                    a_cap = max(1, avail - t_cap)
+                    t_part = clean_track[:t_cap].rstrip(" -–—/｜|·,，")
+                    a_part = clean_artist[:a_cap].rstrip(" -–—/｜|·,，")
+                body = f"{t_part}{sep}{a_part}" if (t_part and a_part) else (t_part or clean_track[:budget])
+    else:
+        body = clean_track
+        if len(body) > budget:
+            body = body[:budget].rstrip(" -–—/｜|·,，") or clean_track[:budget]
+
+    return f"{prefix}{body}{suffix}"[:max_len]
+
+
+def default_offline_tags(*, language: str = "", artist: str = "", track: str = "") -> list[str]:
+    """Generate clean, deduplicated Bilibili tags conforming to count (<=10) and length (<=20) limits."""
+    lang = language_code(language) if language else ""
+    raw_tags = ["KTV字幕", "逐字歌词", "卡拉OK", "MV"]
+    if lang == "ja":
+        raw_tags += ["日文歌", "日语KTV"]
+    elif lang == "zh":
+        raw_tags += ["中文歌", "华语音乐"]
+    elif lang == "en":
+        raw_tags += ["英文歌", "欧美音乐"]
+    else:
+        raw_tags += ["音乐"]
+    if artist:
+        raw_tags.append(artist)
+    if track:
+        raw_tags.append(track)
+
+    tags: list[str] = []
+    seen: set[str] = set()
+    for item in raw_tags:
+        cleaned = re.sub(r"[,，、\r\n\t]+", " ", str(item or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned:
+            continue
+        if len(cleaned) > _BILI_TAG_MAX_LEN:
+            # Prefer first artist/segment before slash if too long, else truncate cleanly
+            short = re.split(r"\s*[/／&]\s*", cleaned, maxsplit=1)[0].strip()
+            cleaned = (short if 0 < len(short) <= _BILI_TAG_MAX_LEN else cleaned[:_BILI_TAG_MAX_LEN]).strip()
+        key = cleaned.casefold()
+        if not cleaned or key in seen:
+            continue
+        seen.add(key)
+        tags.append(cleaned)
+        if len(tags) >= _BILI_TAG_MAX_COUNT:
+            break
+    return tags
+
+
+def normalize_title(title: str, song: str = "", *, language: str = "") -> str:
+    """标题里必须出现「KTV字幕」关键词（B 站搜索/分区识别都吃这个），缺失就按离线模板补齐。"""
     title = (title or song or "").strip()
     if not title:
-        return "KTV字幕"
+        return "【KTV字幕】KTV（逐字扫色）"
     flat = title.replace(" ", "")
     if "KTV字幕" in flat.upper():
-        return title
-    return "%s｜KTV字幕（逐字扫色·汉字注音）" % title
+        return title[:_BILI_TITLE_MAX_LEN]
+    track, artist = resolve_song_title_artist(title)
+    return format_offline_bili_title(track, artist, language=language)
 
 
-def default_meta(song: str, source_url):
-    base = song.strip() or "KTV"
+def default_meta(
+    song: str,
+    source_url,
+    *,
+    language: str = "",
+    video_title: str = "",
+    video_channel: str = "",
+    lrc_meta: dict | None = None,
+):
+    track, artist = resolve_song_title_artist(
+        song, video_title=video_title, video_channel=video_channel, lrc_meta=lrc_meta
+    )
+    title = format_offline_bili_title(track, artist, language=language)
+    tags = default_offline_tags(language=language, artist=artist, track=track)
+    display = f"{track} - {artist}" if artist else track
     return {
-        "title": ("%s｜KTV逐字扫色字幕" % base)[:80],
-        "tags": ["KTV", "逐字歌词", "MV", "音乐"],
-        "desc": ("%s 的 KTV 逐字扫色字幕版，字幕由本地 ASR + 强制对齐自动生成。" % base)[:200],
+        "title": title,
+        "tags": tags,
+        "desc": ("%s 的 KTV 逐字扫色字幕版，字幕由本地强制对齐自动生成。" % display)[:200],
         "source": source_url or "",
     }
 
@@ -4666,10 +4818,16 @@ def _pipeline(args, *, budget=None) -> dict:
                     line["lrc_start"] = stamp
         if use_lrc:
             fixed = drop_lrc_title_credit(fixed, song)
-        meta = default_meta(song, source_url)
+        meta = default_meta(
+            song, source_url, language=lang_code,
+            video_title=video_title_hint, video_channel=video_channel_hint, lrc_meta=lrc_meta,
+        )
         log("采用现成歌词文本 %d 行（跳过模型校正）" % len(fixed))
     elif offline_text:
-        meta = default_meta(song, source_url)
+        meta = default_meta(
+            song, source_url, language=lang_code,
+            video_title=video_title_hint, video_channel=video_channel_hint, lrc_meta=lrc_meta,
+        )
         fixed = [{"text": ln["text"], "trans": ""} for ln in rough]
         log("[离线] 跳过歌词模型调用，直接用 ASR 原文")
     else:
@@ -4682,13 +4840,17 @@ def _pipeline(args, *, budget=None) -> dict:
         if empty:
             raise fail("模型返回的歌词里有 %d 行是空的（原文不是这样的），拒绝生成空字幕。请重试。" % empty)
 
+    fallback_meta = default_meta(
+        song, source_url, language=lang_code,
+        video_title=video_title_hint, video_channel=video_channel_hint, lrc_meta=lrc_meta,
+    )
     if not meta.get("title"):
-        meta.update(default_meta(song, source_url))
-    meta["title"] = normalize_title(meta.get("title"), song)
+        meta.update(fallback_meta)
+    meta["title"] = normalize_title(meta.get("title"), song, language=lang_code)
     if not meta.get("tags"):
-        meta["tags"] = default_meta(song, source_url)["tags"]
+        meta["tags"] = fallback_meta["tags"]
     if not meta.get("desc"):
-        meta["desc"] = default_meta(song, source_url)["desc"]
+        meta["desc"] = fallback_meta["desc"]
     meta["source"] = source_url
 
     (work / "lyrics_fixed.txt").write_text(

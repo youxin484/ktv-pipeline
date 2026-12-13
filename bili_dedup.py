@@ -42,7 +42,7 @@ _BILI_BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 _BILI_AV_RE = re.compile(r"bilibili\.com/video/(av\d+)", re.I)
 
 _KTV_LEADING_TAG_RE = re.compile(
-    r"^\s*[【\[\(（]\s*(?:KTV|逐字扫色|卡拉OK)[^】\]\)）]*[】\]\)）]\s*",
+    r"^\s*[【\[\(（]\s*(?:KTV\s*字幕|KTV|逐字扫色|卡拉OK)[^】\]\)）]*[】\]\)）]\s*",
     re.I,
 )
 _KTV_SEP_SUFFIX_RE = re.compile(
@@ -54,7 +54,7 @@ _KTV_INLINE_SUFFIX_RE = re.compile(
     re.I,
 )
 _TRAILING_NOTE_RE = re.compile(
-    r"\s*[【\[\(（]\s*(?:汉字注音|假名注音|罗马音|双语字幕|中文字幕|官方\s*MV|Official\s*(?:Music\s*)?Video|Official\s*Audio|Lyrics?|MV)\s*[】\]\)）]\s*$",
+    r"\s*[【\[\(（]\s*(?:逐字扫色(?:[·・/、\s]*(?:假名注音|汉字注音|罗马音|双语字幕))?|汉字注音|假名注音|罗马音|双语字幕|中文字幕|KTV\s*字幕|官方\s*MV|Official\s*(?:Music\s*)?Video|Official\s*Audio|Lyrics?|MV)\s*[】\]\)）]\s*$",
     re.I,
 )
 

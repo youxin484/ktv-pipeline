@@ -47,7 +47,7 @@ def test_missing_deepseek_key_uses_asr_lyrics_for_requested_bilingual(monkeypatc
         "歌", rough, True, ktv.ApiBudget(2), None, ""
     )
     assert fixed == [{"text": rough[0]["text"], "trans": ""}]
-    assert meta["title"].startswith("歌")
+    assert meta["title"] == "【KTV字幕】歌（逐字扫色）"
     assert "DEEPSEEK_API_KEY" in reason
     assert ktv.resolve_subtitle_mode("bilingual", fixed)[0] == "alternating"
 
