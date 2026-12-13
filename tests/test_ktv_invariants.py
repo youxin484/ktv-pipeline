@@ -1270,3 +1270,170 @@ def test_offline_cache_version_v2_ignores_legacy_downloads(monkeypatch, tmp_path
     v2, url2, _ = auto_ktv.resolve_video("Thriller", args, ktv.ApiBudget(2))
     assert v2 == v1 and url2 == "https://youtu.be/full"
     assert len(searches) == 1
+
+
+def test_mv_relevance_rejects_unrelated_popular_mv_and_prefers_matching_artist_title():
+    # 同歌手热门无关 MV（1亿播放 + Official MV）不能顶包目标歌名
+    kataomoi = {
+        "id": "wrong",
+        "title": "Aimer 『Kataomoi』MUSIC VIDEO（FULL version）",
+        "channel": "Aimer Official YouTube Channel",
+        "duration": 215,
+        "view_count": 100_000_000,
+        "channel_is_verified": True,
+        "url": "https://youtu.be/wrong",
+    }
+    love_mv = {
+        "id": "right",
+        "title": "Aimer - L-O-V-E",
+        "channel": "Aimer - Topic",
+        "duration": 182,
+        "view_count": 50_000,
+        "url": "https://youtu.be/right",
+    }
+    assert ktv.mv_candidate_relevance(kataomoi, "aimer L-O-V-E")["relevant"] is False
+    assert ktv.mv_candidate_relevance(love_mv, "aimer L-O-V-E")["relevant"] is True
+    assert ktv.score_mv_candidate(love_mv, song="aimer L-O-V-E", rank=1) > ktv.score_mv_candidate(kataomoi, song="aimer L-O-V-E", rank=0) + 80
+    best, idx = ktv.pick_offline_mv("aimer L-O-V-E", [kataomoi, love_mv])
+    assert best["id"] == "right" and idx == 2
+
+    # 全部候选都无关时必须快速失败，绝不静默做成别的歌
+    with pytest.raises(ktv.KtvError, match="高度匹配的原版 MV"):
+        ktv.pick_offline_mv("aimer L-O-V-E", [kataomoi])
+    with pytest.raises(ktv.KtvError, match="高度匹配的原版 MV"):
+        ktv.pick_offline_mv("Vaundy 僕は今日も", [
+            {"id": "v1", "title": "忘れる前に", "channel": "Vaundy", "duration": 251, "url": "https://youtu.be/v1"},
+        ])
+    with pytest.raises(ktv.KtvError, match="高度匹配的原版 MV"):
+        ktv.pick_offline_mv("奎萨 Static Heart", [
+            {"id": "q1", "title": "赫兹海的夜晚", "channel": "奎萨", "duration": 220, "url": "https://youtu.be/q1"},
+        ])
+
+    # 倒置标题 "歌名 - 歌手" 与含额外前缀的合理标题应保持放行
+    reversed_cand = {"id": "rev", "title": "L-O-V-E - Aimer", "channel": "Music", "duration": 185, "url": "u"}
+    assert ktv.mv_candidate_relevance(reversed_cand, "Aimer - L-O-V-E")["relevant"] is True
+    eurobeat = {"id": "eb", "title": "Initial D - No One Sleep In Tokyo", "channel": "Eurobeat", "duration": 290, "url": "u"}
+    assert ktv.mv_candidate_relevance(eurobeat, "Edo Boys No One Sleep In Tokyo")["relevant"] is True
+
+
+def test_mv_picker_penalizes_reverb_echo_and_modded_versions():
+    cands = [
+        {"id": "echo", "title": "KAKO - 15cm | Echo × Reverb |", "channel": "Vibes", "duration": 195, "view_count": 200_000, "url": "u1"},
+        {"id": "bass", "title": "KAKO - 15cm (Bass Boosted)", "channel": "Bass", "duration": 195, "view_count": 100_000, "url": "u2"},
+        {"id": "piano", "title": "KAKO - 15cm (Piano Cover)", "channel": "Piano", "duration": 195, "view_count": 100_000, "url": "u3"},
+        {"id": "clean", "title": "KAKO - 15cm (Official Audio)", "channel": "KAKO", "duration": 192, "view_count": 12_000, "url": "u4"},
+    ]
+    for bad in cands[:3]:
+        assert ktv.has_strong_mv_penalty(bad, song="KAKO 15cm") is True
+        assert ktv.score_mv_candidate(bad, song="KAKO 15cm", rank=0) < 0
+    best, idx = ktv.pick_offline_mv("KAKO 15cm", cands)
+    assert best["id"] == "clean" and idx == 4
+
+    # 歌名本身叫 Echo 时不误伤
+    echo_song = {"id": "es", "title": "Crusher-P - ECHO (Official)", "channel": "Crusher-P", "duration": 230, "url": "u5"}
+    assert ktv.has_strong_mv_penalty(echo_song, song="Echo") is False
+    assert ktv.score_mv_candidate(echo_song, song="Echo", rank=0) > 40
+
+
+def test_find_cached_video_skips_modded_and_irrelevant_stale_caches(tmp_path):
+    cache_dir = tmp_path / "downloads"
+    ver = auto_ktv.OFFLINE_PICK_CACHE_VERSION
+
+    # 1) 旧缓存命中 Echo × Reverb 魔改词 → 跳过
+    d1 = cache_dir / ver / "kako"
+    d1.mkdir(parents=True)
+    f1 = d1 / "KAKO - 15cm Echo Reverb.mp4"
+    f1.write_bytes(b"mod")
+    ktv.write_song_cache(Path(str(f1) + ".source.json"), "KAKO 15cm", {
+        "title": "KAKO - 15cm | Echo × Reverb |", "channel": "Vibes", "height": 1080, "pick_version": ver,
+    })
+    assert auto_ktv.find_cached_video(cache_dir, "KAKO 15cm", 1080, pick_version=ver) is None
+
+    # 2) 旧缓存张冠李戴（aimer L-O-V-E 存了 Kataomoi）→ 跳过
+    d2 = cache_dir / ver / "aimer"
+    d2.mkdir(parents=True)
+    f2 = d2 / "Aimer Kataomoi.mp4"
+    f2.write_bytes(b"wrong")
+    ktv.write_song_cache(Path(str(f2) + ".source.json"), "aimer L-O-V-E", {
+        "title": "Aimer 『Kataomoi』MUSIC VIDEO（FULL version）",
+        "channel": "Aimer Official YouTube Channel",
+        "height": 1080, "pick_version": ver,
+    })
+    assert auto_ktv.find_cached_video(cache_dir, "aimer L-O-V-E", 1080, pick_version=ver) is None
+
+    # 3) 正常匹配的旧缓存（ビビデバ -> BIBBIDIBA）→ 保持命中
+    d3 = cache_dir / ver / "bibideba"
+    d3.mkdir(parents=True)
+    f3 = d3 / "Hoshimachi Suisei - BIBBIDIBA (official).mp4"
+    f3.write_bytes(b"ok")
+    ktv.write_song_cache(Path(str(f3) + ".source.json"), "ビビデバ", {
+        "title": "Hoshimachi Suisei - BIBBIDIBA (official)",
+        "channel": "Suisei Channel",
+        "height": 1080, "pick_version": ver,
+    })
+    hit = auto_ktv.find_cached_video(cache_dir, "ビビデバ", 1080, pick_version=ver)
+    assert hit == f3
+
+
+def test_detect_asr_gibberish_blocks_hallucinations_and_allows_clean_lyrics():
+    # 1) 真实高混响火星文（中英碎片乱拼 + 异常越南语变音符）
+    gibberish = [
+        "寫ờ 懂 發 dehydrate", "我", "thrill", "事 instability",
+        "大 Indiana", "h bothered", "Knowledge", "寻思 他姐 Volkswagen",
+        "ieval", "kia", "bed ch", "你 shortly",
+    ]
+    assert ktv.detect_asr_gibberish(gibberish, duration=190.0, language="zh") is not None
+
+    # 2) 生僻 CJK 扩展区 / 异常语系字符混入
+    exotic = ["正常的歌词第一行", "正常的歌词第二行", "㐀㐁㐂乱码字符", "正常的歌词第四行", "正常的歌词第五行", "正常的歌词第六行"]
+    assert ktv.detect_asr_gibberish(exotic, duration=180.0, language="zh") is not None
+
+    # 3) 长歌极度稀疏输出（>=90s 仅 3 行有效词）
+    sparse = ["Try.", "Wait.", "Okay."]
+    assert ktv.detect_asr_gibberish(sparse, duration=210.0, language="en") is not None
+
+    # 4) Whisper 死循环重复幻觉
+    looped = ["Thank you for watching."] * 14 + ["Bye."]
+    assert ktv.detect_asr_gibberish(looped, duration=180.0, language="en") is not None
+
+    # 5) 正常纯 ASR（含双语副歌、完整中文/日文/英文歌、短测试片段）绝不误杀
+    clean_ja_bilingual = [
+        "努力 未来 a beautiful star",
+        "努力 未来 a beautiful star",
+        "努力 未来 a beautiful star",
+        "ランドリー今日はガラ空きでラッキーデイ",
+        "かったりい油汚れもこれでバイバイ",
+        "誰だ誰だ頭の中呼びかける声は",
+        "あれが欲しいこれが欲しいと歌っている",
+        "幸せになりたい楽して生きていたい",
+        "この手に掴みたいあなたのその胸の中",
+        "ハッピーで埋め尽くしてレストインピースまで行こうぜ",
+        "いつか見た地獄もいいところ愛をばら撒いて",
+        "アイラブユー貶してくれ全部奪って笑ってくれマイハニー",
+    ]
+    assert ktv.detect_asr_gibberish(clean_ja_bilingual, duration=193.0, language="ja") is None
+
+    clean_zh = [
+        "故事的小黄花 从出生那年就飘着",
+        "童年的荡秋千 随记忆一直晃到现在",
+        "吹着前奏望着天空 我想起花瓣试着掉落",
+        "为你翘课的那一天 花落的那一天",
+        "教室的那一间 我怎么看不见",
+        "消失的下雨天 我好想再淋一遍",
+        "没想到失去的勇气我还留着",
+        "好想再问一遍 你会等待还是离开",
+    ]
+    assert ktv.detect_asr_gibberish(clean_zh, duration=269.0, language="zh") is None
+
+    clean_en = [
+        "It's close to midnight and something evil's lurking in the dark",
+        "Under the moonlight you see a sight that almost stops your heart",
+        "You try to scream but terror takes the sound before you make it",
+        "You start to freeze as horror looks you right between the eyes",
+        "You're paralyzed because this is thriller thriller night",
+        "And no one's gonna save you from the beast about to strike",
+    ]
+    assert ktv.detect_asr_gibberish(clean_en, duration=312.0, language="en") is None
+
+    # 短合成单测片段（<90s）不触发长歌稀疏熔断
+    assert ktv.detect_asr_gibberish(["hello world", "second line"], duration=12.0, language="en") is None

@@ -82,7 +82,11 @@ def find_cached_video(cache_dir: Path, hint: str, max_height: int = 0, pick_vers
                 continue
             if max_height and not 0 < int(data.get("height") or 0) <= max_height:
                 continue
-            if kp.has_strong_mv_penalty(data.get("title") or video.stem, data.get("channel") or "", hint):
+            title = data.get("title") or video.stem
+            channel = data.get("channel") or ""
+            if kp.has_strong_mv_penalty(title, channel, hint):
+                continue
+            if not kp.mv_candidate_relevance({"title": title, "channel": channel}, hint)["relevant"]:
                 continue
         except (OSError, ValueError, TypeError, AttributeError):
             continue

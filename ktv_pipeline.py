@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import difflib
+from functools import lru_cache
 import gc
 import hashlib
 import json
@@ -697,18 +698,22 @@ _OFFLINE_STRONG_PENALTY_TERMS = (
     ("试听", r"试听|試聽"),
     ("片段", r"片段|剪辑|剪輯"),
     ("cover", r"\bcover\b"),
+    ("piano cover", r"\bpiano\s+(?:cover|ver(?:sion)?|arrangement)\b|钢琴版|鋼琴版|ピアノ(?:アレンジ|カバー)"),
     ("翻唱", r"翻唱|歌ってみた|弾いてみた|踊ってみた|吹奏楽|弹唱|彈唱|演奏"),
     ("reaction", r"\breact(?:ions?|s\s+to)?\b|リアクション"),
-    ("nightcore", r"\bnightcore\b"),
-    ("sped up", r"\bsped[\s\-_]*up\b|\bspeed[\s\-_]*up\b"),
-    ("slowed", r"\bslowed\b"),
+    ("reverb", r"\breverb(?:ed)?\b|混响|混響|リバーブ"),
+    ("echo", r"\becho\b|回声|回聲|エコー"),
+    ("bass boosted", r"\bbass[\s\-_]*boost(?:ed)?\b|重低音"),
+    ("nightcore", r"\bnightcore\b|\bdaycore\b|\bnightstep\b"),
+    ("sped up", r"\bsped[\s\-_]*up\b|\bspeed[\s\-_]*up\b|加速版|加速"),
+    ("slowed", r"\bslowed\b|\bslow\s*down\b|降速版|降速|变速|變速"),
     ("1 hour", r"\b(?:1|10|24)\s*hours?\b|\b(?:1|10)hr\b"),
     ("loop", r"\bloop(?:ed)?\b"),
     ("karaoke", r"\bkaraoke\b|カラオケ|卡拉\s*ok|\bktv\s*版"),
     ("instrumental", r"\binstrumental\b|\boff[\s\-_]*vocal\b|\bbacking\s+track\b|オフボーカル|ガイドメロディ|\binst\.?\b"),
     ("伴奏", r"伴奏|纯音乐|純音樂|消音|无人声|無人聲"),
-    ("8d", r"\b8d\b"),
-    ("remix", r"\bremix\b|\bmashup\b"),
+    ("8d", r"\b(?:8d|3d|16d|32d)\b"),
+    ("remix", r"\bremix\b|\bmashup\b|\bbootleg\b"),
     ("acapella", r"\ba\s*cappella\b|\bacapella\b"),
     ("parody", r"\bparody\b|恶搞|惡搞|鬼畜"),
     ("tutorial", r"\btutorial\b|\blesson\b|教学|教學"),
@@ -739,6 +744,192 @@ def has_strong_mv_penalty(title: str, channel: str = "", song: str = "") -> bool
     )
 
 
+_MV_RELEVANCE_MIN = 0.35
+_EN_REL_STOPWORDS = frozenset({"the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "and", "or", "feat", "ft"})
+
+
+@lru_cache(maxsize=512)
+def _ja_romaji_key(text: str) -> str:
+    try:
+        import pykakasi
+
+        conv = pykakasi.kakasi().convert(text)
+        raw = "".join(item.get("hepburn") or "" for item in conv).lower()
+        return "".join(ch for ch in raw if "a" <= ch <= "z")
+    except Exception:
+        return ""
+
+
+@lru_cache(maxsize=512)
+def _zh_pinyin_key(text: str) -> str:
+    try:
+        from pypinyin import Style, lazy_pinyin
+
+        raw = "".join(lazy_pinyin(text, style=Style.NORMAL)).lower()
+        return "".join(ch for ch in raw if "a" <= ch <= "z")
+    except Exception:
+        return ""
+
+
+def _collapse_spelled_hyphens(text: str) -> str:
+    # Collapse spelled-out titles like "L-O-V-E" -> "love" so they don't shatter into single letters.
+    return re.sub(
+        r"(?<![a-z0-9])([a-z])(?:-[a-z]){2,}(?![a-z0-9])",
+        lambda m: m.group(0).replace("-", ""),
+        text,
+        flags=re.I,
+    )
+
+
+def _rel_tokens(text: str) -> list[str]:
+    norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", str(text or "")).casefold())
+    raw = re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", norm)
+    tokens = [t for t in raw if t]
+    meaningful = [t for t in tokens if not (t.isascii() and len(t) == 1)]
+    return meaningful or tokens
+
+
+def _token_match_score(qtok: str, target_norm: str, target_tokens: list[str], target_pinyin: str) -> float:
+    if not qtok or not target_norm:
+        return 0.0
+    if qtok.isascii():
+        if qtok in target_tokens:
+            return 1.0
+        # Match joined tokens (e.g. "kickback" vs "kick back") or prefix/suffix for >=4 chars
+        joined = "".join(t for t in target_tokens if t.isascii())
+        if len(qtok) >= 4 and qtok in joined:
+            return 0.9
+        if len(qtok) >= 4:
+            for t in target_tokens:
+                if t.isascii() and (t.startswith(qtok) or qtok.startswith(t)) and min(len(t), len(qtok)) >= 4:
+                    return 0.85
+        if len(qtok) >= 6:
+            best = max((difflib.SequenceMatcher(None, qtok, t).ratio() for t in target_tokens if t.isascii() and len(t) >= 5), default=0.0)
+            if best >= 0.80:
+                return best
+        return 0.0
+
+    # CJK / Kana / Hangul token
+    if qtok in target_norm:
+        return 1.0
+    if len(qtok) >= 2:
+        # Character overlap for slight Traditional/Simplified or spacing differences
+        chars = [ch for ch in qtok if ch.isalnum()]
+        if chars:
+            hit = sum(1 for ch in chars if ch in target_norm) / len(chars)
+            if hit >= 0.75:
+                return hit
+    # Simplified <-> Traditional Chinese via Pinyin
+    if re.search(r"[\u3400-\u9fff]", qtok):
+        q_py = _zh_pinyin_key(qtok)
+        if len(q_py) >= 4 and target_pinyin and q_py in target_pinyin:
+            return 0.95
+    # Kana / Kanji <-> Romaji (e.g., ビビデバ <-> BIBBIDIBA, カタオモイ <-> Kataomoi)
+    if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", qtok):
+        q_rom = _ja_romaji_key(qtok)
+        if len(q_rom) >= 4:
+            ascii_targets = [t for t in target_tokens if t.isascii() and len(t) >= 4]
+            joined_ascii = "".join(ascii_targets)
+            if q_rom in joined_ascii:
+                return 0.92
+            best = max((difflib.SequenceMatcher(None, q_rom, t).ratio() for t in ascii_targets), default=0.0)
+            if best >= 0.75:
+                return best
+    return 0.0
+
+
+def _group_relevance(tokens: list[str], target_norm: str, target_tokens: list[str], target_pinyin: str) -> float:
+    if not tokens:
+        return 1.0
+    weights = []
+    hits = []
+    for tok in tokens:
+        w = 0.35 if tok in _EN_REL_STOPWORDS and len(tokens) > 1 else 1.0
+        weights.append(w)
+        hits.append(w * _token_match_score(tok, target_norm, target_tokens, target_pinyin))
+    total_w = sum(weights)
+    return sum(hits) / total_w if total_w > 0 else 0.0
+
+
+def mv_candidate_relevance(cand: dict, song: str = "") -> dict:
+    """Measure how well a YouTube candidate matches the requested song title (and optional artist)."""
+    song_raw = unicodedata.normalize("NFKC", str(song or "")).strip()
+    if not song_raw:
+        return {"track_rel": 1.0, "artist_rel": 0.0, "relevant": True}
+
+    title_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", str(cand.get("title") or "")).casefold())
+    channel_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", str(cand.get("channel") or "")).casefold())
+    meta_norm = f"{title_norm} {channel_norm}".strip()
+    title_tokens = _rel_tokens(title_norm)
+    meta_tokens = _rel_tokens(meta_norm)
+    title_py = _zh_pinyin_key(title_norm) if re.search(r"[\u3400-\u9fff]", title_norm) else ""
+    meta_py = _zh_pinyin_key(meta_norm) if re.search(r"[\u3400-\u9fff]", meta_norm) else ""
+
+    # Parse candidate's own Artist / Track side when formatted like "Aimer 『Kataomoi』" or "Artist - Title"
+    cand_artist_raw, cand_track_raw = parse_artist_track_from_title(
+        str(cand.get("title") or ""), "", str(cand.get("channel") or "")
+    )
+    cand_artist_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", f"{cand_artist_raw} {channel_norm}").casefold())
+    cand_artist_tokens = _rel_tokens(cand_artist_norm)
+    cand_artist_py = _zh_pinyin_key(cand_artist_norm) if re.search(r"[\u3400-\u9fff]", cand_artist_norm) else ""
+
+    cand_track_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", cand_track_raw or str(cand.get("title") or "")).casefold())
+    cand_track_tokens = _rel_tokens(cand_track_norm)
+    cand_track_py = _zh_pinyin_key(cand_track_norm) if re.search(r"[\u3400-\u9fff]", cand_track_norm) else ""
+
+    exp_artist, exp_track = parse_explicit_artist_track(song_raw)
+    artist_tokens: list[str] = []
+    track_tokens: list[str] = []
+
+    if exp_artist and exp_track:
+        artist_tokens = _rel_tokens(exp_artist)
+        track_tokens = _rel_tokens(exp_track)
+    else:
+        space_parts = [p for p in _collapse_spelled_hyphens(song_raw).split() if p]
+        if len(space_parts) >= 2:
+            # Check if leading token(s) clearly match the candidate's artist/channel (e.g. "Vaundy 僕は今日も", "aimer L-O-V-E")
+            lead1_tokens = _rel_tokens(space_parts[0])
+            lead1_is_artist = bool(lead1_tokens) and _group_relevance(
+                lead1_tokens, cand_artist_norm, cand_artist_tokens, cand_artist_py
+            ) >= 0.8
+            if lead1_is_artist:
+                artist_tokens = lead1_tokens
+                track_tokens = _rel_tokens(" ".join(space_parts[1:]))
+            elif len(space_parts) >= 3:
+                lead2_tokens = _rel_tokens(" ".join(space_parts[:2]))
+                if lead2_tokens and _group_relevance(
+                    lead2_tokens, cand_artist_norm, cand_artist_tokens, cand_artist_py
+                ) >= 0.8:
+                    artist_tokens = lead2_tokens
+                    track_tokens = _rel_tokens(" ".join(space_parts[2:]))
+        if not track_tokens:
+            track_tokens = _rel_tokens(song_raw)
+
+    # When artist is identified (explicitly or via artist-prefix), verify track against candidate's track/title!
+    if artist_tokens:
+        artist_rel = _group_relevance(artist_tokens, meta_norm, meta_tokens, meta_py)
+        # Check track against candidate track side only when candidate's parsed artist actually matches the query artist
+        # (so reversed "Title - Artist" uploads still match cleanly).
+        cand_artist_only_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", cand_artist_raw).casefold())
+        cand_artist_only_tokens = _rel_tokens(cand_artist_only_norm)
+        cand_artist_only_py = _zh_pinyin_key(cand_artist_only_norm) if re.search(r"[\u3400-\u9fff]", cand_artist_only_norm) else ""
+        cand_artist_matches = bool(cand_artist_raw) and (
+            _group_relevance(artist_tokens, cand_artist_only_norm, cand_artist_only_tokens, cand_artist_only_py) >= 0.6
+        )
+        track_rel_side = _group_relevance(track_tokens, cand_track_norm, cand_track_tokens, cand_track_py)
+        track_rel_title = _group_relevance(track_tokens, title_norm, title_tokens, title_py)
+        track_rel = track_rel_side if (cand_track_raw and cand_artist_matches) else track_rel_title
+    else:
+        artist_rel = 0.0
+        track_rel = _group_relevance(track_tokens, title_norm, title_tokens, title_py)
+
+    return {
+        "track_rel": round(track_rel, 4),
+        "artist_rel": round(artist_rel, 4),
+        "relevant": track_rel >= _MV_RELEVANCE_MIN,
+    }
+
+
 def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
     """Zero-token heuristic score for ranking YouTube MV candidates."""
     title = str(cand.get("title") or "")
@@ -751,10 +942,10 @@ def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
 
     score = 0.0
 
-    # 1) 非标准版 / 衍生二创强降权（若用户主动搜了该词，则不扣分）
+    # 1) 非标准版 / 魔改 / 衍生二创强降权（若用户主动搜了该词，则不扣分）
     for _label, pattern in _OFFLINE_STRONG_PENALTY_TERMS:
         if re.search(pattern, haystack_meta, flags=re.I) and not re.search(pattern, song_norm, flags=re.I):
-            score -= 55.0
+            score -= 110.0
 
     # 2) 歌词字幕搬运 / 现场版轻度降权（仍优于短版/翻唱/伴奏）
     for _label, pattern in _OFFLINE_MODERATE_PENALTY_TERMS:
@@ -782,12 +973,13 @@ def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
     if isinstance(views, (int, float)) and views >= 1000:
         score += min(8.0, max(0.0, math.log10(float(views)) - 3.0) * 1.4)
 
-    # 5) 歌名关键词命中度与 YouTube 原始排序温和保序
-    query_tokens = [t for t in re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", song_norm.casefold()) if t]
-    if query_tokens:
-        target_cf = haystack_meta.casefold()
-        matched = sum(1 for tok in query_tokens if tok in target_cf)
-        score += 8.0 * (matched / len(query_tokens))
+    # 5) 歌名/歌手相关性强权重与无关热门顶包重扣分
+    if song_norm:
+        rel = mv_candidate_relevance(cand, song_norm)
+        score += 45.0 * rel["track_rel"]
+        score += 20.0 * rel["artist_rel"]
+        if not rel["relevant"]:
+            score -= 110.0
     score += max(0.0, 6.0 - 1.2 * max(0, int(rank)))
     return round(score, 3)
 
@@ -796,13 +988,126 @@ def pick_offline_mv(song: str, cands):
     """Pick the best MV candidate without calling any LLM; returns (candidate, 1-based index)."""
     if not cands:
         raise fail("没有可用的视频候选。")
-    scored = [(score_mv_candidate(cand, song=song, rank=i), -i, i, cand) for i, cand in enumerate(cands)]
-    best_score, _, best_idx, best = max(scored)
+    evaluated = []
+    for i, cand in enumerate(cands):
+        rel = mv_candidate_relevance(cand, song)
+        sc = score_mv_candidate(cand, song=song, rank=i)
+        evaluated.append((rel["relevant"], sc, -i, i, cand, rel))
+    relevant_items = [item for item in evaluated if item[0]]
+    if song and not relevant_items:
+        top_titles = " / ".join(str(c.get("title") or "")[:36] for c in cands[:3])
+        log("[离线选片] 全部 %d 条候选与《%s》相关性过低（例如：%s）" % (len(cands), song, top_titles), "警告")
+        raise fail("未找到与《%s》高度匹配的原版 MV，请补充歌手名如 /ktv 歌手 - 歌名 或直接发视频链接" % song)
+    pool = relevant_items or evaluated
+    _, best_score, _, best_idx, best, best_rel = max(pool)
     log(
-        "[离线选片] 选中第 %d/%d 条（评分 %.1f）：%s（%s｜%s）"
-        % (best_idx + 1, len(cands), best_score, best["title"][:60], best["channel"][:20], fmt_mmss(best.get("duration") or 0))
+        "[离线选片] 选中第 %d/%d 条（评分 %.1f，相关度 %.2f）：%s（%s｜%s）"
+        % (best_idx + 1, len(cands), best_score, best_rel["track_rel"],
+           best["title"][:60], best["channel"][:20], fmt_mmss(best.get("duration") or 0))
     )
     return best, best_idx + 1
+
+
+def _is_exotic_asr_char(ch: str, lang: str = "") -> bool:
+    """Detect rare CJK extension / unexpected script chars typical of Whisper noise hallucinations."""
+    cp = ord(ch)
+    if ch == "\ufffd":
+        return True
+    # CJK Extension A, CJK Compatibility Ideographs, CJK Extension B-G
+    if (0x3400 <= cp <= 0x4DBF) or (0xF900 <= cp <= 0xFAFF) or (0x20000 <= cp <= 0x323AF):
+        return True
+    # Latin Extended Additional (e.g. Vietnamese stacked diacritics like 'ờ') in zh/ja/en songs
+    if 0x1E00 <= cp <= 0x1EFF and lang in {"zh", "ja", "en", ""}:
+        return True
+    # Unexpected non-CJK/non-Latin scripts inside zh/ja/en songs
+    if lang in {"zh", "ja", "en"} and (
+        (0x0400 <= cp <= 0x052F)      # Cyrillic
+        or (0x0590 <= cp <= 0x06FF)   # Hebrew / Arabic
+        or (0x0900 <= cp <= 0x0E7F)   # Indic / Thai
+        or (0xAC00 <= cp <= 0xD7AF)   # Hangul
+    ):
+        return True
+    return False
+
+
+def detect_asr_gibberish(lines, duration: float, language: str = "") -> str | None:
+    """Return a concise reason string if pure-ASR output looks like unusable gibberish/hallucination."""
+    clean_lines = [str(x or "").strip() for x in (lines or []) if str(x or "").strip()]
+    if not clean_lines:
+        return "纯 ASR 未识别出有效歌词"
+
+    lang = language_code(language) if language else ""
+    n_lines = len(clean_lines)
+
+    # 1) 生僻 CJK 扩展区 / 异常语系乱码字符（例如高混响音频下 Whisper 吐出的越南语变音符或扩展区汉字）
+    exotic_chars = 0
+    exotic_lines = 0
+    for ln in clean_lines:
+        hits = sum(1 for ch in ln if _is_exotic_asr_char(ch, lang))
+        if hits:
+            exotic_chars += hits
+            exotic_lines += 1
+    if exotic_chars >= 3 or (n_lines >= 6 and exotic_lines / n_lines >= 0.12) or (exotic_chars >= 2 and n_lines <= 12):
+        return "纯 ASR 包含多处生僻/异常乱码字符（%d 处）" % exotic_chars
+
+    # 2) 高频单行碎片化中英乱拼（如「寫ờ 懂 發 dehydrate」「事 instability」「寻思 他姐 Volkswagen」）
+    mash_lines = 0
+    unique_mash = set()
+    for ln in clean_lines:
+        cjk_chars = re.findall(r"[\u3400-\u9fff\u3040-\u30ff]", ln)
+        en_words = re.findall(r"[A-Za-z]{2,}", ln)
+        if not cjk_chars or not en_words:
+            continue
+        if not any(len(w) >= 3 for w in en_words):
+            continue
+        cjk_runs = re.findall(r"[\u3400-\u9fff\u3040-\u30ff]+", ln)
+        short_cjk_runs = sum(1 for run in cjk_runs if len(run) <= 2)
+        is_fragment_mash = (
+            len(cjk_chars) <= 3
+            or (short_cjk_runs >= 2 and len(en_words) <= 2)
+        )
+        if is_fragment_mash:
+            mash_lines += 1
+            unique_mash.add(re.sub(r"\s+", " ", ln.casefold()))
+    if len(unique_mash) >= 3 and mash_lines / n_lines >= 0.25:
+        return "纯 ASR 出现高频碎片化中英乱拼（%d/%d 行）" % (mash_lines, n_lines)
+
+    # 3) 完整歌曲（>=90s）有效行极少或通篇极短碎片词
+    if duration and float(duration) >= 90.0:
+        valid_lines = 0
+        tiny_lines = 0
+        total_sig = 0
+        total_units = 0
+        for ln in clean_lines:
+            cjk_n = len(re.findall(r"[\u3400-\u9fff\u3040-\u30ff]", ln))
+            en_words = re.findall(r"[A-Za-z0-9]+", ln)
+            sig = _sig_count(ln)
+            units = cjk_n + len(en_words)
+            total_sig += sig
+            total_units += units
+            if sig >= 2:
+                valid_lines += 1
+            if cjk_n <= 2 and len(en_words) <= 1 and units <= 2:
+                tiny_lines += 1
+        if valid_lines < 6 or total_sig < 25:
+            return "纯 ASR 仅识别出极少有效歌词（%d 行/%d 字符，歌曲 %.0f 秒）" % (valid_lines, total_sig, float(duration))
+        mean_units = total_units / n_lines
+        if n_lines >= 6 and (tiny_lines / n_lines) >= 0.60 and mean_units < 2.6:
+            return "纯 ASR 输出以零散碎片词为主（%.0f%% 为超短碎片，均长 %.1f）" % (100.0 * tiny_lines / n_lines, mean_units)
+
+    # 4) Whisper 死循环重复幻觉（同一句话占全曲 >=70% 且唯一句极少）
+    if n_lines >= 12:
+        norm_counts: dict[str, int] = {}
+        for ln in clean_lines:
+            key = re.sub(r"[\s\W_]+", "", ln.casefold())
+            if key:
+                norm_counts[key] = norm_counts.get(key, 0) + 1
+        if norm_counts:
+            top_count = max(norm_counts.values())
+            if top_count >= 10 and len(norm_counts) <= 3 and top_count / n_lines >= 0.70:
+                return "纯 ASR 出现严重重复幻觉（同一句重复 %d/%d 次）" % (top_count, n_lines)
+
+    return None
 
 
 def duration_limit(value):
@@ -4388,6 +4693,14 @@ def _pipeline(args, *, budget=None) -> dict:
     fixed = drop_backing_lines(fixed, "歌词")
     if not fixed:
         raise fail("过滤伴唱后没有可对齐的歌词")
+    if lyrics_source_used == "asr":
+        gibberish_reason = detect_asr_gibberish([f["text"] for f in fixed], duration, lang_code)
+        if gibberish_reason:
+            log("[歌词熔断] %s" % gibberish_reason, "警告")
+            raise fail(
+                "未命中歌词库且 AI 听写结果疑似乱码（%s），已中止渲染以避免生成错误字幕。"
+                "请补充完整歌手和歌名重试（如 /ktv 歌手 - 歌名）" % gibberish_reason
+            )
 
     entries = None
     alignment = "stable_ts"
