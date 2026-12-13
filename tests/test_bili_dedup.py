@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unit tests for Bilibili channel dedup, auto-upload guardrails, and staggered scheduling."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+import auto_ktv
+import bili_dedup
+import ktv_pipeline as kp
+
+
+def test_strip_ktv_suffixes_and_normalize_song_key():
+    assert bili_dedup.normalize_song_key("Man in the Mirror 逐字扫色字幕") == "maninthemirror"
+    assert bili_dedup.normalize_song_key("Michael Jackson - Man in the Mirror | KTV逐字扫色字幕") == "michaeljacksonmaninthemirror"
+    assert bili_dedup.normalize_song_key("米津玄師 Lemon｜逐字扫色 KTV 字幕（汉字注音）") == "米津玄師lemon"
+    assert bili_dedup.normalize_song_key("周杰倫 晴天｜逐字扫色 KTV 字幕（汉字注音）") == "周杰倫晴天"
+    assert bili_dedup.normalize_song_key("【KTV】ビビデバ (Official Video)") == "ビビデバ"
+    assert bili_dedup.normalize_song_key("ビビデバ 逐字扫色字幕") == "ビビデバ"
+    assert bili_dedup.extract_video_id("https://www.youtube.com/watch?v=8ZP5eqm4JqM&t=5") == "yt:8ZP5eqm4JqM"
+    assert bili_dedup.extract_video_id("https://youtu.be/8ZP5eqm4JqM") == "yt:8ZP5eqm4JqM"
+    assert bili_dedup.extract_video_id("https://www.bilibili.com/video/BV147ywzyEjE/") == "bili:BV147ywzyEjE"
+    assert bili_dedup.is_bilibili_source_url("https://www.bilibili.com/video/BV147ywzyEjE") is True
+    assert bili_dedup.is_bilibili_source_url("https://b23.tv/abc123") is True
+    assert bili_dedup.is_bilibili_source_url("https://www.youtube.com/watch?v=8ZP5eqm4JqM") is False
+
+
+def test_ledger_sync_ttl_merge_and_duplicate_matching(tmp_path):
+    ledger_path = tmp_path / "bilibili_uploaded.json"
+    calls = []
+
+    def fake_fetcher(_cookie):
+        calls.append(1)
+        return {
+            "mid": 123456,
+            "sync_source": "channel_member",
+            "items": [
+                {
+                    "bvid": "BV1eYC2zEEr5",
+                    "title": "ビビデバ 逐字扫色字幕",
+                    "song_key": bili_dedup.normalize_song_key("ビビデバ 逐字扫色字幕"),
+                    "source_url": "https://www.youtube.com/watch?v=8ZP5eqm4JqM",
+                    "video_id": "yt:8ZP5eqm4JqM",
+                    "scheduled_at": 2_000_000_000,
+                    "uploaded_at": 1_999_980_000,
+                    "origin": "channel_member",
+                },
+                {
+                    "bvid": "BV1yZCqz3ESF",
+                    "title": "残酷な天使のテーゼ 高橋洋子 逐字扫色字幕",
+                    "song_key": bili_dedup.normalize_song_key("残酷な天使のテーゼ 高橋洋子 逐字扫色字幕"),
+                    "source_url": "",
+                    "video_id": "",
+                    "scheduled_at": 0,
+                    "uploaded_at": 1_999_000_000,
+                    "origin": "channel_member",
+                },
+            ],
+        }
+
+    # 1) 首次同步落盘，TTL 内复用不重拉
+    ledger, warn = bili_dedup.sync_channel_ledger("cookies.json", ledger_path, ttl_sec=1800, now=10_000, fetcher=fake_fetcher)
+    assert warn == "" and len(calls) == 1 and ledger_path.is_file()
+    ledger2, warn2 = bili_dedup.sync_channel_ledger("cookies.json", ledger_path, ttl_sec=1800, now=10_500, fetcher=fake_fetcher)
+    assert warn2 == "" and len(calls) == 1 and len(ledger2["channel_items"]) == 2
+
+    # 2) 记录本地台账后合并查重
+    bili_dedup.record_local_upload(
+        ledger_path,
+        song="Michael Jackson - Thriller",
+        title="Michael Jackson - Thriller | KTV逐字扫色字幕",
+        source_url="https://youtu.be/sOnqjkJTMaA",
+        bvid="BV1abc123456",
+        scheduled_at=2_000_005_000,
+        uploaded_at=10_600,
+        auto=True,
+    )
+    merged = bili_dedup.load_ledger(ledger_path)
+
+    # 同源 video_id 命中（哪怕歌名写成英文 BIBBIDIBA）
+    dup_vid = bili_dedup.find_duplicate(merged, song="BIBBIDIBA", title="BIBBIDIBA", source_url="https://youtu.be/8ZP5eqm4JqM")
+    assert dup_vid is not None and dup_vid["matched_by"] == "video_id" and dup_vid["bvid"] == "BV1eYC2zEEr5"
+
+    # 剥离固定后缀后同歌名命中
+    dup_key = bili_dedup.find_duplicate(merged, song="ビビデバ", title="ビビデバ | KTV逐字扫色字幕", source_url="")
+    assert dup_key is not None and dup_key["matched_by"] == "song_key"
+
+    # 歌手/歌名调换词序命中
+    dup_tok = bili_dedup.find_duplicate(merged, song="高橋洋子 残酷な天使のテーゼ", title="高橋洋子 残酷な天使のテーゼ", source_url="")
+    assert dup_tok is not None and dup_tok["matched_by"] == "token_set" and dup_tok["bvid"] == "BV1yZCqz3ESF"
+
+    # 本地台账命中
+    dup_local = bili_dedup.find_duplicate(merged, song="Michael Jackson Thriller", title="Michael Jackson - Thriller", source_url="")
+    assert dup_local is not None and dup_local["bvid"] == "BV1abc123456"
+
+    # 未收录新歌不误报
+    assert bili_dedup.find_duplicate(merged, song="周杰伦 稻香", title="周杰伦 稻香", source_url="https://youtu.be/sHD_z90ZKV0") is None
+
+
+def test_fetch_channel_archives_falls_back_to_public_space(monkeypatch, tmp_path):
+    cookie = tmp_path / "cookies.json"
+    cookie.write_text(json.dumps({
+        "cookie_info": {"cookies": [{"name": "SESSDATA", "value": "secret"}, {"name": "DedeUserID", "value": "42"}]},
+        "token_info": {"mid": 42},
+    }), encoding="utf-8")
+
+    monkeypatch.setattr(bili_dedup, "_fetch_member_archives", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(bili_dedup, "_fetch_public_space_archives", lambda mid, *a, **kw: [
+        {"bvid": "BV1pub123456", "title": "晴天 逐字扫色字幕", "song_key": "晴天", "source_url": "", "video_id": "", "scheduled_at": 0, "uploaded_at": 100, "origin": "channel_public"}
+    ])
+
+    res = bili_dedup.fetch_channel_archives(cookie)
+    assert res["sync_source"] == "channel_public"
+    assert res["mid"] == 42
+    assert len(res["items"]) == 1 and res["items"][0]["bvid"] == "BV1pub123456"
+
+
+def test_auto_upload_quality_gate_daily_limit_and_stagger():
+    # 1) 质量与来源门禁
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://www.youtube.com/watch?v=abc12345678",
+    ) == (None, "")
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="asr", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://www.youtube.com/watch?v=abc12345678",
+    )[0] == "skipped_quality"
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="stable_ts", timeline_warnings=0,
+        source_url="https://www.youtube.com/watch?v=abc12345678",
+    )[0] == "skipped_quality"
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=2,
+        source_url="https://www.youtube.com/watch?v=abc12345678",
+    )[0] == "skipped_quality"
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://www.bilibili.com/video/BV147ywzyEjE",
+    )[0] == "skipped_bili_source"
+    assert bili_dedup.check_auto_upload_eligibility(
+        lyrics_source="lrclib", alignment="mms_fa", timeline_warnings=0,
+        source_url="https://b23.tv/xyz999",
+    )[0] == "skipped_bili_source"
+
+    # 2) 每日自动投稿计数（只计当天 auto=True）
+    now_ts = time.time()
+    ledger = {
+        "channel_items": [
+            {"scheduled_at": int(now_ts + 5 * 3600)},
+        ],
+        "local_uploads": [
+            {"uploaded_at": int(now_ts - 60), "auto": True, "scheduled_at": int(now_ts + 5 * 3600 + 1800)},
+            {"uploaded_at": int(now_ts - 120), "auto": False, "scheduled_at": 0},
+            {"uploaded_at": int(now_ts - 48 * 3600), "auto": True, "scheduled_at": 0},
+        ],
+    }
+    assert bili_dedup.count_daily_auto_uploads(ledger, now=now_ts) == 1
+
+    # 3) 错峰排期：最低 4h05m；若已有更晚排期则顺延 >= 30 分钟
+    empty_ts = bili_dedup.compute_staggered_schedule_ts({"channel_items": [], "local_uploads": []}, delay_hours=3, now=now_ts)
+    assert empty_ts == int(now_ts) + bili_dedup.MIN_SCHEDULE_LEAD_SEC
+
+    staggered = bili_dedup.compute_staggered_schedule_ts(ledger, delay_hours=3, now=now_ts)
+    assert staggered == int(now_ts + 5 * 3600 + 1800) + bili_dedup.STAGGER_GAP_SEC
+
+
+def _stub_run_song_env(monkeypatch, tmp_path, *, summary_overrides=None, source_url="https://www.youtube.com/watch?v=newVideo1234", upload_impl=None, channel_items=None):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    video = tmp_path / "src.mp4"
+    video.write_bytes(b"video")
+    ledger_path = tmp_path / "bilibili_uploaded.json"
+
+    monkeypatch.setattr(auto_ktv, "resolve_video", lambda song, args, budget: (video, source_url, False))
+    monkeypatch.setattr(auto_ktv, "trim_downloads", lambda *a, **kw: None)
+
+    def fake_pipeline(ns, *, budget):
+        out_mp4 = Path(ns.outdir) / "raw.mp4"
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"rendered-mp4")
+        cover = Path(ns.outdir) / "cover.jpg"
+        cover.write_bytes(b"jpg")
+        base = {
+            "ok": True,
+            "output": str(out_mp4),
+            "cover": str(cover),
+            "ass": str(Path(ns.outdir) / "ktv.ass"),
+            "source": source_url,
+            "lines": 40,
+            "alignment": "mms_fa",
+            "aligner_checkpoint": "models/song-mms-v4.pt",
+            "lyrics_source": "lrclib",
+            "warnings": [],
+            "timeline_warnings": [],
+            "alignment_fallback_reason": [],
+            "bilibili_meta": {"title": ns.song, "tags": ["KTV"], "desc": "desc"},
+        }
+        if summary_overrides:
+            base.update(summary_overrides)
+        return base
+
+    monkeypatch.setattr(kp, "pipeline", fake_pipeline)
+    monkeypatch.setattr(
+        bili_dedup,
+        "fetch_channel_archives",
+        lambda _cookie: {"mid": 99, "sync_source": "channel_member", "items": list(channel_items or [])},
+    )
+    upload_calls = []
+    if upload_impl is None:
+        def default_upload(*a, **kw):
+            upload_calls.append(kw)
+            return {"uploaded": True, "cmd": ["biliup"], "bvid": "BV1new123456", "scheduled_at": kw.get("dtime_ts") or 0}
+        upload_impl = default_upload
+    monkeypatch.setattr(kp, "upload_to_bilibili", upload_impl)
+    return ledger_path, upload_calls
+
+
+def test_auto_upload_bili_pipeline_gates_dedup_limit_and_error_isolation(monkeypatch, tmp_path):
+    # 1) 满足全部质量门禁 → 自动错峰投稿，0 Token，写入台账
+    ledger_path, calls = _stub_run_song_env(monkeypatch, tmp_path / "ok")
+    args = auto_ktv.build_parser().parse_args([
+        "New Song", "--offline-text", "--auto-upload-bili",
+        "--outdir", str(tmp_path / "ok" / "out"),
+        "--cache-downloads", str(tmp_path / "ok" / "dl"),
+        "--bili-ledger", str(ledger_path),
+    ])
+    res = auto_ktv.run_song("New Song", args)
+    assert res["ok"] is True
+    assert res["api"]["calls"] == 0
+    assert res["upload"]["upload_status"] == "uploaded"
+    assert res["upload"]["bvid"] == "BV1new123456"
+    assert len(calls) == 1 and calls[0]["dtime_ts"] >= int(time.time()) + bili_dedup.MIN_SCHEDULE_LEAD_SEC - 5
+
+    # 2) 同一首歌再点 → 命中本地台账去重跳过
+    res_dup = auto_ktv.run_song("New Song", args)
+    assert res_dup["ok"] is True
+    assert res_dup["upload"]["upload_status"] == "skipped_duplicate"
+    assert res_dup["upload"]["duplicate_bvid"] == "BV1new123456"
+    assert len(calls) == 1  # 未再次调用 biliup
+
+    # 3) ASR 歌词 / 时间轴告警 / B站来源 → 质量门禁拦截（仍输出 MP4）
+    for overrides, src, expected in [
+        ({"lyrics_source": "asr"}, "https://youtu.be/aaa11111111", "skipped_quality"),
+        ({"timeline_warnings": ["warn1"]}, "https://youtu.be/bbb22222222", "skipped_quality"),
+        ({}, "https://www.bilibili.com/video/BV147ywzyEjE", "skipped_bili_source"),
+    ]:
+        sub = tmp_path / expected / src[-6:]
+        lp, sub_calls = _stub_run_song_env(monkeypatch, sub, summary_overrides=overrides, source_url=src)
+        a = auto_ktv.build_parser().parse_args([
+            "Gate Song", "--offline-text", "--auto-upload-bili",
+            "--outdir", str(sub / "out"), "--cache-downloads", str(sub / "dl"), "--bili-ledger", str(lp),
+        ])
+        r = auto_ktv.run_song("Gate Song", a)
+        assert r["ok"] is True and Path(r["output"]).is_file()
+        assert r["upload"]["upload_status"] == expected
+        assert len(sub_calls) == 0
+
+    # 4) 每日上限拦截（使用步骤 1 已写入 1 条今日自动投稿的 ledger_path，换一首全新 YouTube 歌）
+    _stub_run_song_env(monkeypatch, tmp_path / "cap", source_url="https://youtu.be/fresh9999999")
+    monkeypatch.setenv("KTV_BILI_MAX_DAILY_UPLOADS", "1")
+    res_cap = auto_ktv.run_song("Another Fresh Song", args)
+    assert res_cap["ok"] is True
+    assert res_cap["upload"]["upload_status"] == "skipped_daily_limit"
+    monkeypatch.delenv("KTV_BILI_MAX_DAILY_UPLOADS", raising=False)
+
+    # 5) B 站上传抛异常时绝不阻断 MP4 输出（upload_status == "upload_failed", ok == True）
+    sub_err = tmp_path / "err"
+    def boom(*a, **kw):
+        raise kp.fail("cookie=secret expired")
+    lp_err, _ = _stub_run_song_env(monkeypatch, sub_err, upload_impl=boom)
+    a_err = auto_ktv.build_parser().parse_args([
+        "Crash Safe Song", "--offline-text", "--auto-upload-bili",
+        "--outdir", str(sub_err / "out"), "--cache-downloads", str(sub_err / "dl"), "--bili-ledger", str(lp_err),
+    ])
+    r_err = auto_ktv.run_song("Crash Safe Song", a_err)
+    assert r_err["ok"] is True and Path(r_err["output"]).is_file()
+    assert r_err["upload"]["upload_status"] == "upload_failed"
+    summary_obj = auto_ktv.upload_summary(r_err["upload"])
+    assert summary_obj["status"] == "upload_failed"
+    assert "secret" not in json.dumps(summary_obj, ensure_ascii=False)
+
+
+def test_manual_upload_also_respects_channel_dedup(monkeypatch, tmp_path):
+    lp, calls = _stub_run_song_env(
+        monkeypatch,
+        tmp_path / "manual",
+        source_url="https://www.youtube.com/watch?v=8ZP5eqm4JqM",
+        channel_items=[{
+            "bvid": "BV1eYC2zEEr5",
+            "title": "ビビデバ 逐字扫色字幕",
+            "song_key": "ビビデバ",
+            "source_url": "https://www.youtube.com/watch?v=8ZP5eqm4JqM",
+            "video_id": "yt:8ZP5eqm4JqM",
+            "scheduled_at": 0,
+            "uploaded_at": 1000,
+        }],
+    )
+    args = auto_ktv.build_parser().parse_args([
+        "ビビデバ", "--offline-text", "--upload",
+        "--outdir", str(tmp_path / "manual" / "out"),
+        "--cache-downloads", str(tmp_path / "manual" / "dl"),
+        "--bili-ledger", str(lp),
+    ])
+    res = auto_ktv.run_song("ビビデバ", args)
+    assert res["ok"] is True
+    assert res["upload"]["upload_status"] == "skipped_duplicate"
+    assert res["upload"]["duplicate_bvid"] == "BV1eYC2zEEr5"
+    assert len(calls) == 0

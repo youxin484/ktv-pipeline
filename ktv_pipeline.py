@@ -4364,7 +4364,7 @@ def find_biliup():
 
 
 def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime: int, cookie, dry_run: bool,
-                       copyright: int = 0):
+                       copyright: int = 0, dtime_ts: int | None = None):
     exe = find_biliup()
     tags = ",".join(meta["tags"][:10]) if meta.get("tags") else "KTV,音乐"
     cmd = [exe or "biliup"]
@@ -4388,19 +4388,26 @@ def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime:
         cmd += ["--copyright", "2", "--source", source_url]
     else:
         cmd += ["--copyright", "1"]
-    if dtime and dtime > 0:
+    scheduled_at = 0
+    if (dtime_ts and int(dtime_ts) > 0) or (dtime and dtime > 0):
         # biliup-rs 的 --dtime 是「10 位 Unix 时间戳」，且要求距当前 > 4 小时
         now = time.time()
-        ts = int(now + float(dtime) * 3600.0)
         min_ts = int(now + 4 * 3600 + 300)
-        if ts < min_ts:
-            log("[提示] biliup 要求 --dtime 距当前 >4 小时，已把 %s 小时顺延到 4 小时 5 分" % dtime)
-            ts = min_ts
+        if dtime_ts and int(dtime_ts) > 0:
+            ts = int(dtime_ts)
+            if ts < min_ts:
+                ts = min_ts
+        else:
+            ts = int(now + float(dtime) * 3600.0)
+            if ts < min_ts:
+                log("[提示] biliup 要求 --dtime 距当前 >4 小时，已把 %s 小时顺延到 4 小时 5 分" % dtime)
+                ts = min_ts
+        scheduled_at = ts
         cmd += ["--dtime", str(ts)]
 
     if dry_run:
         log("[演练] 不上传，仅打印命令：\n  %s" % " ".join(cmd))
-        return {"uploaded": False, "dry_run": True, "cmd": cmd}
+        return {"uploaded": False, "dry_run": True, "cmd": cmd, "scheduled_at": scheduled_at}
     if not exe:
         raise fail(
             "未找到 biliup（biliup-rs）。先安装：https://github.com/biliup/biliup-rs/releases\n"
@@ -4412,7 +4419,9 @@ def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime:
         raise fail(
             "biliup 上传返回非 0 退出码 %s（不要盲目重试，先登录后台确认稿件是否已创建）：\n%s" % (res.rc, res.tail)
         )
-    return {"uploaded": True, "cmd": cmd, "output": res.tail}
+    bv_match = re.search(r"\b(BV[0-9A-Za-z]{10})\b", (res.stdout or "") + "\n" + (res.tail or ""))
+    bvid = bv_match.group(1) if bv_match else ""
+    return {"uploaded": True, "cmd": cmd, "output": res.tail, "bvid": bvid, "scheduled_at": scheduled_at}
 
 
 # ----------------------------------------------------------------------------

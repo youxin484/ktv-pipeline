@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import bili_dedup  # noqa: E402
 import ktv_pipeline as kp  # noqa: E402
 
 DEFAULT_CACHE = HERE / ".ktv_cache" / "downloads"
@@ -393,26 +394,147 @@ def _run_song(song: str, args) -> dict:
     meta = dict(base_meta)
     meta["title"] = title or song
 
-    upload_result = {"uploaded": False, "reason": "dry-run（未加 --upload）"}
+    upload_result = {"uploaded": False, "upload_status": "dry_run", "reason": "dry-run（未加 --upload）"}
     resolved_source = source_url or summary.get("source") or ""
     effective_kind = args.copyright if args.copyright in (1, 2) else (2 if resolved_source else 1)
     if effective_kind == 2 and not resolved_source:
         effective_kind = 1
-    if args.upload:
-        kp.emit("upload", "biliup 投稿（%s，延时 %d 小时）" % ("转载" if effective_kind == 2 else "自制", args.delay_hours))
-        upload_result = kp.upload_to_bilibili(
-            final_mp4,
-            final_cover,
-            meta,
+    ledger_path = Path(args.bili_ledger) if getattr(args, "bili_ledger", "") else bili_dedup.default_ledger_path()
+    auto_upload_bili = bool(getattr(args, "auto_upload_bili", False)) and not bool(args.upload)
+
+    if auto_upload_bili:
+        skip_status, skip_reason = bili_dedup.check_auto_upload_eligibility(
+            lyrics_source=summary.get("lyrics_source") or "",
+            alignment=summary.get("alignment") or "",
+            timeline_warnings=len(summary.get("timeline_warnings") or []),
             source_url=resolved_source,
-            tid=args.tid,
-            dtime=args.delay_hours,
-            cookie=args.biliup_cookie,
-            dry_run=False,
-            copyright=args.copyright,
         )
+        if skip_status:
+            kp.log("[自动投稿] %s" % skip_reason, "提示")
+            upload_result = {"uploaded": False, "upload_status": skip_status, "reason": skip_reason}
+        else:
+            ledger, sync_warn = bili_dedup.sync_channel_ledger(args.biliup_cookie, ledger_path)
+            if sync_warn:
+                kp.log("[防重] %s" % sync_warn, "警告")
+            dup = bili_dedup.find_duplicate(ledger, song=song, title=meta["title"], source_url=resolved_source)
+            if dup:
+                dup_label = " ".join(x for x in (dup.get("bvid"), dup.get("title")) if x)
+                kp.log("[防重] 命中 B 站已有稿件（%s）：%s" % (dup.get("matched_by"), dup_label), "提示")
+                upload_result = {
+                    "uploaded": False,
+                    "upload_status": "skipped_duplicate",
+                    "reason": "跳过重复投稿（已有：%s）" % (dup_label or "频道已有同曲"),
+                    "duplicate_bvid": dup.get("bvid") or "",
+                    "duplicate_title": dup.get("title") or "",
+                    "matched_by": dup.get("matched_by") or "",
+                }
+            else:
+                max_daily = bili_dedup.max_daily_uploads_from_env()
+                today_count = bili_dedup.count_daily_auto_uploads(ledger)
+                if today_count >= max_daily:
+                    reason = "今日自动投稿已达上限（%d/%d）" % (today_count, max_daily)
+                    kp.log("[限流] %s，仅保留本地 MP4" % reason, "提示")
+                    upload_result = {"uploaded": False, "upload_status": "skipped_daily_limit", "reason": reason}
+                else:
+                    scheduled_ts = bili_dedup.compute_staggered_schedule_ts(ledger, delay_hours=args.delay_hours)
+                    kp.emit(
+                        "upload",
+                        "自动投稿 B 站（%s，定时排期 %s）"
+                        % ("转载" if effective_kind == 2 else "自制",
+                           time.strftime("%m-%d %H:%M", time.localtime(scheduled_ts))),
+                    )
+                    try:
+                        res = kp.upload_to_bilibili(
+                            final_mp4,
+                            final_cover,
+                            meta,
+                            source_url=resolved_source,
+                            tid=args.tid,
+                            dtime=0,
+                            dtime_ts=scheduled_ts,
+                            cookie=args.biliup_cookie,
+                            dry_run=False,
+                            copyright=args.copyright,
+                        )
+                        actual_ts = int(res.get("scheduled_at") or scheduled_ts)
+                        bvid = str(res.get("bvid") or "")
+                        bili_dedup.record_local_upload(
+                            ledger_path,
+                            song=song,
+                            title=meta["title"],
+                            source_url=resolved_source,
+                            bvid=bvid,
+                            scheduled_at=actual_ts,
+                            auto=True,
+                        )
+                        upload_result = {
+                            **res,
+                            "uploaded": True,
+                            "upload_status": "uploaded",
+                            "bvid": bvid,
+                            "scheduled_at": actual_ts,
+                        }
+                    except (Exception, SystemExit) as exc:
+                        kp.log("[自动投稿] B 站投稿失败（已保留本地 MP4）：%s" % exc, "警告")
+                        upload_result = {
+                            "uploaded": False,
+                            "upload_status": "upload_failed",
+                            "reason": "B 站自动投稿失败（已保留本地 MP4）",
+                        }
+    elif args.upload:
+        ledger, sync_warn = bili_dedup.sync_channel_ledger(args.biliup_cookie, ledger_path)
+        if sync_warn:
+            kp.log("[防重] %s" % sync_warn, "警告")
+        dup = bili_dedup.find_duplicate(ledger, song=song, title=meta["title"], source_url=resolved_source)
+        if dup:
+            dup_label = " ".join(x for x in (dup.get("bvid"), dup.get("title")) if x)
+            kp.log("[防重] 命中 B 站已有稿件（%s）：%s" % (dup.get("matched_by"), dup_label), "提示")
+            upload_result = {
+                "uploaded": False,
+                "upload_status": "skipped_duplicate",
+                "reason": "跳过重复投稿（已有：%s）" % (dup_label or "频道已有同曲"),
+                "duplicate_bvid": dup.get("bvid") or "",
+                "duplicate_title": dup.get("title") or "",
+                "matched_by": dup.get("matched_by") or "",
+            }
+        else:
+            scheduled_ts = (
+                bili_dedup.compute_staggered_schedule_ts(ledger, delay_hours=args.delay_hours)
+                if (args.delay_hours and args.delay_hours > 0) else 0
+            )
+            kp.emit("upload", "biliup 投稿（%s，延时 %d 小时）" % ("转载" if effective_kind == 2 else "自制", args.delay_hours))
+            res = kp.upload_to_bilibili(
+                final_mp4,
+                final_cover,
+                meta,
+                source_url=resolved_source,
+                tid=args.tid,
+                dtime=args.delay_hours,
+                dtime_ts=scheduled_ts or None,
+                cookie=args.biliup_cookie,
+                dry_run=False,
+                copyright=args.copyright,
+            )
+            actual_ts = int(res.get("scheduled_at") or scheduled_ts or 0)
+            bvid = str(res.get("bvid") or "")
+            bili_dedup.record_local_upload(
+                ledger_path,
+                song=song,
+                title=meta["title"],
+                source_url=resolved_source,
+                bvid=bvid,
+                scheduled_at=actual_ts,
+                auto=False,
+            )
+            upload_result = {
+                **res,
+                "uploaded": True,
+                "upload_status": "uploaded",
+                "bvid": bvid,
+                "scheduled_at": actual_ts,
+            }
     else:
-        upload_result = kp.upload_to_bilibili(
+        res = kp.upload_to_bilibili(
             final_mp4,
             final_cover,
             meta,
@@ -423,6 +545,7 @@ def _run_song(song: str, args) -> dict:
             dry_run=True,
             copyright=args.copyright,
         )
+        upload_result = {**res, "upload_status": "dry_run"}
 
     return {
         "ok": True,
@@ -484,6 +607,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--font", default="SimHei")
     p.add_argument("--crf", type=int, default=None)
     p.add_argument("--upload", action="store_true", help="真的投稿（不加就是 dry-run）")
+    p.add_argument("--auto-upload-bili", action="store_true",
+                   help="全员点歌自动投稿 B 站（含频道防重、质量门禁、每日上限与错峰定时；失败不阻断 MP4 输出）")
+    p.add_argument("--bili-ledger", default="",
+                   help="B 站防重缓存/台账路径（默认 D:\\ktv-pipeline\\cache\\bilibili_uploaded.json）")
     p.add_argument("--delay-hours", "--dtime", type=kp.nonnegative_int, default=3)
     p.add_argument("--tid", type=int, default=130)
     p.add_argument("--copyright", type=int, default=0, choices=[0, 1, 2],
@@ -502,6 +629,26 @@ def alignment_summary(summary):
         "lyrics_source": summary.get("lyrics_source") or "unknown",
         "timeline_warnings": len(summary.get("timeline_warnings") or []),
         "local_fallbacks": len(summary.get("alignment_fallback_reason") or []) if backend == "mms_fa" else 0,
+    }
+
+
+def upload_summary(up: dict) -> dict:
+    """Strictly whitelisted, sanitized upload status object for downstream consumers (e.g. QQ bridge)."""
+    status = str(up.get("upload_status") or ("uploaded" if up.get("uploaded") else ("dry_run" if up.get("dry_run") else "unknown")))
+    bvid = str(up.get("bvid") or "").strip()
+    if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+        bvid = ""
+    dup_bvid = str(up.get("duplicate_bvid") or "").strip()
+    if not re.fullmatch(r"BV[0-9A-Za-z]{10}", dup_bvid):
+        dup_bvid = ""
+    dup_title = re.sub(r"[\r\n]+", " ", str(up.get("duplicate_title") or "")).strip()[:80]
+    scheduled_at = int(up.get("scheduled_at") or 0) if str(up.get("scheduled_at") or "").isdigit() else 0
+    return {
+        "status": status,
+        "bvid": bvid,
+        "scheduled_at": scheduled_at,
+        "duplicate_bvid": dup_bvid,
+        "duplicate_title": dup_title,
     }
 
 
@@ -554,6 +701,7 @@ def main(argv=None) -> int:
             up = summary["upload"]
             if up.get("cmd"):
                 print("【命令】%s" % " ".join(up["cmd"]))
+            print("【投稿】" + json.dumps(upload_summary(up), ensure_ascii=False))
             print("【状态】%s" % ("已投稿" if up.get("uploaded") else ("dry-run（未真正投稿）" if up.get("dry_run") else up.get("reason", ""))))
         except KeyboardInterrupt:
             raise
