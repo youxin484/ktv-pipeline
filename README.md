@@ -7,9 +7,10 @@
 ## English Documentation
 
 ### Quick Links
-- **GitHub Repository**: [https://github.com/youxin484/ktv-pipeline](https://github.com/youxin484/ktv-pipeline)
+- **GitHub Code Repository**: [https://github.com/youxin484/ktv-pipeline](https://github.com/youxin484/ktv-pipeline)
 - **HuggingFace Model Weights**: [https://huggingface.co/xin33468/song-mms-aligner](https://huggingface.co/xin33468/song-mms-aligner)
-- **Rendered KTV Demos (Bilibili)**: [https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
+- **Rendered KTV Demos (Bilibili)**: [https://space.bilibili.com/3747573389070018](https://space.bilibili.com/3747573389070018)
+- **Author's Bilibili**: [https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
 
 ### Overview & Key Highlights
 
@@ -54,7 +55,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Dow
 ### 快捷链接
 - **GitHub 代码仓库**：[https://github.com/youxin484/ktv-pipeline](https://github.com/youxin484/ktv-pipeline)
 - **HuggingFace 模型权重**：[https://huggingface.co/xin33468/song-mms-aligner](https://huggingface.co/xin33468/song-mms-aligner)
-- **B站实测成品主页**：[https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
+- **KTV 成品投稿平台（B站）**：[https://space.bilibili.com/3747573389070018](https://space.bilibili.com/3747573389070018)
+- **作者 B站主页**：[https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
 
 输入**一个歌名**、**视频链接**或**本地视频**，全自动产出：
 
