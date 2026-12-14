@@ -1,6 +1,10 @@
 # Windows x64 setup. Run from any directory with powershell.exe -NoProfile -ExecutionPolicy Bypass -File <path>.
+# Pass -DownloadModels to fetch song-mms-v4.pt and song-mms-v5-ja.pt from HuggingFace (override repo via $env:KTV_HF_REPO or -HfRepo).
 [CmdletBinding()]
-param()
+param(
+    [switch]$DownloadModels,
+    [string]$HfRepo = $(if ($env:KTV_HF_REPO) { $env:KTV_HF_REPO } else { 'youxin484/song-mms-aligner' })
+)
 
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
@@ -88,6 +92,41 @@ try {
     Invoke-Checked $VenvPython @('-m', 'pip', '--disable-pip-version-check', 'install',
         '-r', (Join-Path $Root 'requirements.txt'))
     Invoke-Checked $VenvPython @('-m', 'pip', 'check')
+
+    $ModelsDir = Join-Path $Root 'models'
+    $v4Path = Join-Path $ModelsDir 'song-mms-v4.pt'
+    $v5Path = Join-Path $ModelsDir 'song-mms-v5-ja.pt'
+    if ($DownloadModels -or (-not (Test-Path -LiteralPath $v4Path -PathType Leaf))) {
+        Write-Host "[3.5/6] Downloading pretrained aligner weights from HuggingFace ($HfRepo)"
+        New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
+        $dlScript = @"
+import os
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+
+repo_id = os.environ["KTV_SETUP_HF_REPO"]
+models_dir = Path(os.environ["KTV_SETUP_MODELS_DIR"])
+for fname in ("song-mms-v4.pt", "song-mms-v5-ja.pt"):
+    dest = models_dir / fname
+    if dest.is_file() and dest.stat().st_size > 0:
+        print(f"Already present: {dest.name} ({dest.stat().st_size:,} bytes)")
+        continue
+    print(f"Downloading {fname} from {repo_id} ...")
+    hf_hub_download(repo_id=repo_id, filename=fname, local_dir=str(models_dir))
+    print(f"Saved: {dest} ({dest.stat().st_size:,} bytes)")
+"@
+        $env:KTV_SETUP_HF_REPO = $HfRepo
+        $env:KTV_SETUP_MODELS_DIR = $ModelsDir
+        try {
+            $dlScript | & $VenvPython -X utf8 - | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "WARNING: HuggingFace model download failed (repo=$HfRepo). Place song-mms-v4.pt and song-mms-v5-ja.pt in models/ manually or rerun with -HfRepo <owner/repo>."
+            }
+        } finally {
+            Remove-Item Env:KTV_SETUP_HF_REPO -ErrorAction SilentlyContinue
+            Remove-Item Env:KTV_SETUP_MODELS_DIR -ErrorAction SilentlyContinue
+        }
+    }
 
     Write-Host '[4/6] Checking CUDA, model and bundled tools'
     $check = @"

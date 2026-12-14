@@ -5,7 +5,7 @@
 设计约束：
 1. 只读读取 cookies.json（绝不打印、回显或落盘 Cookie / Token / Access Key）。
 2. 优先拉取创作中心接口（含已发布、定时中、审核中稿件），接口受限时自动回退公开空间列表；
-   拉取结果与本地投稿台账统一缓存在 D:\\ktv-pipeline\\cache\\bilibili_uploaded.json。
+   拉取结果与本地投稿台账统一缓存在 .ktv_cache/bilibili_uploaded.json（可用 KTV_BILI_LEDGER_PATH 覆盖）。
 3. 所有判定规则均为通用规则，无单曲特判，0 Token 消耗。
 """
 
@@ -59,13 +59,29 @@ _TRAILING_NOTE_RE = re.compile(
 )
 
 
+def _env_or_dotenv(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    env_file = HERE / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == name:
+                    return v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
 def default_ledger_path() -> Path:
-    env_path = os.environ.get("KTV_BILI_LEDGER_PATH", "").strip()
+    env_path = _env_or_dotenv("KTV_BILI_LEDGER_PATH")
     if env_path:
         return Path(env_path)
-    d_root = Path(r"D:\ktv-pipeline")
-    if os.name == "nt" and d_root.is_dir():
-        return d_root / "cache" / "bilibili_uploaded.json"
     return HERE / ".ktv_cache" / "bilibili_uploaded.json"
 
 

@@ -1,6 +1,8 @@
 # 凭据 / 登录态
 cookies.json
 cookie.json
+yt_token.json
+yt_client_secret.json
 youtube_cookies.txt
 www.youtube.com_cookies.txt
 key.txt
@@ -21,13 +23,17 @@ __pycache__/
 
 # 生成物（成片、封面、字幕工程）
 output/
+hf_release/
 training/data/
 training/data_v2/
 training/data_v35/
+training/data_v4/
+training/data_v5/
 training/raw_datasets/
 training/runs/
 training/eval_report*.md
 models/*.pt
+models/Qwen3-ASR-1.7B/
 *.ass
 *.mp4
 *.wav

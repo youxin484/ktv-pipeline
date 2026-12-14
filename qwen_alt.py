@@ -5,8 +5,8 @@
 设计目标：
 1. 专门针对 Demucs 分离后的 vocals.wav：先按人声能量与静音间隙切成自然乐句（跳过纯间奏，单段 <= 25s），
    避免长静音幻觉与 12GB 显存膨胀。
-2. 直接加载本地 D:\\ktv-pipeline\\models\\Qwen3-ASR-1.7B（支持原版 thinker.* 权重自动映射与 HF 格式，
-   关闭远程 kernel 下载，零 C 盘写入、零外部 API Token）。
+2. 直接加载本地 models/Qwen3-ASR-1.7B（或 KTV_QWEN3_ASR_DIR 指定目录；支持原版 thinker.* 权重自动映射与 HF 格式，
+   关闭远程 kernel 下载，零外部 API Token）。
 3. 推理完毕在 finally 中立刻释放模型与显存缓存（del + gc.collect + torch.cuda.empty_cache），
    绝不与后续 song-mms-v5-ja / v4 争抢 RTX 3060 12GB 显存。
 4. 本地未安装权重或依赖缺失时抛出 Qwen3AsrUnavailable，供上游优雅回退到原有 faster-whisper/stable-ts。
@@ -25,7 +25,6 @@ from typing import Callable
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_D_MODEL_DIR = Path(r"D:\ktv-pipeline\models\Qwen3-ASR-1.7B")
 DEFAULT_LOCAL_MODEL_DIR = HERE / "models" / "Qwen3-ASR-1.7B"
 SAMPLE_RATE = 16000
 
@@ -87,16 +86,33 @@ def normalize_qwen_lang(raw: str | None) -> str:
     return _LANG_NAME_TO_CODE.get(head, head[:2] if len(head) == 2 and head.isalpha() else "")
 
 
+def _env_or_dotenv(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    env_file = HERE / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == name:
+                    return v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
 def resolve_qwen3_model_dir(model_dir: str | Path | None = None) -> Path | None:
-    """Locate local Qwen3-ASR-1.7B directory (env override -> D drive -> repo models)."""
+    """Locate local Qwen3-ASR-1.7B directory (explicit arg -> KTV_QWEN3_ASR_DIR -> repo models/)."""
     candidates: list[Path] = []
     if model_dir:
         candidates.append(Path(model_dir))
-    env_dir = os.environ.get("KTV_QWEN3_ASR_DIR", "").strip()
+    env_dir = _env_or_dotenv("KTV_QWEN3_ASR_DIR")
     if env_dir:
         candidates.append(Path(env_dir))
-    if os.name == "nt":
-        candidates.append(DEFAULT_D_MODEL_DIR)
     candidates.append(DEFAULT_LOCAL_MODEL_DIR)
 
     for cand in candidates:

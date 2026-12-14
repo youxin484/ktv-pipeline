@@ -58,7 +58,6 @@ def test_qwen_alt_unavailable_and_vram_cleanup_on_error(monkeypatch, tmp_path):
     empty_dir = tmp_path / "empty_model"
     empty_dir.mkdir()
     monkeypatch.setenv("KTV_QWEN3_ASR_DIR", str(empty_dir))
-    monkeypatch.setattr(qwen_alt, "DEFAULT_D_MODEL_DIR", tmp_path / "nope_d")
     monkeypatch.setattr(qwen_alt, "DEFAULT_LOCAL_MODEL_DIR", tmp_path / "nope_local")
     assert qwen_alt.resolve_qwen3_model_dir() is None
     assert qwen_alt.is_qwen3_available() is False

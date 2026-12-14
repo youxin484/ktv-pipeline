@@ -1,15 +1,65 @@
-# KTV 逐字扫色字幕流水线（本地 + 零第三方 API 依赖）
+# ktv-pipeline — 全本地零 Token KTV 逐字扫色字幕流水线
 
-输入**一个歌名**或**一个本地视频**，全自动产出：
+> **English Overview**
+> **ktv-pipeline** is a local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle generator for **Chinese (`zh`), Japanese (`ja` with automatic furigana ruby), and English (`en`)** music videos. Powered by Demucs vocal separation, fine-tuned dual-head **MMS_FA** singing-voice forced aligners (`song-mms-v4.pt` + Japanese specialist `song-mms-v5-ja.pt`, hosted on HuggingFace at [`youxin484/song-mms-aligner`](https://huggingface.co/youxin484/song-mms-aligner)), a **5-tier zero-token lyrics funnel** (manual → LRCLIB → NetEase Cloud Music → creator CC/description → local `Qwen3-ASR-1.7B` / Whisper), and a 7-stage deterministic timeline & ASS rendering engine.
+> - **Code License**: [MIT License](LICENSE)
+> - **Pretrained Weights License**: `CC BY-NC-SA 4.0` (non-commercial research & personal use; see HuggingFace model card)
+> - **Automated Tests**: `317 passed` (`pytest -q`)
 
-1. 官方 MV（yt-dlp 搜索下载，或无则用你的本地视频）
-2. **逐字双色扫色字幕**（`\kf` 卡拉OK 效果，本地 ASR + 强制对齐算时间轴）
+---
+
+输入**一个歌名**、**视频链接**或**本地视频**，全自动产出：
+
+1. 官方 MV（`yt-dlp` 离线相关性评分选片下载，或直接使用本地视频）
+2. **逐字双色扫色字幕**（`\kf` 卡拉OK 效果，Demucs 分离人声 + 双头 MMS_FA 强制对齐算毫秒级时间轴）
 3. 压制好的成品 `output/<歌名>_KTV.mp4` + 封面 `output/<歌名>_cover.jpg`
-4. 可选：自动投稿到 B 站（`biliup`）
+4. 可选：频道防重 + 质量门禁 + 错峰定时自动投稿到 B 站（`biliup`）
 
-> **默认双行版式**使用 `alternating`，上下轨轮流扫色。日语汉字上方显示假名注音，可用 `--mode roll` 启用倒计时。
+> **默认双行版式**使用 `alternating`，上下轨轮流扫色并强制保障同轨 0 重叠。日语汉字上方自动生成假名注音，可用 `--mode roll` 启用倒计时。
 
-> **成本控制铁律**：字幕时间轴、毫秒数、`.ass` 全部由本地工具 + 确定性 Python 计算，大模型只做「改错字 / 出译文 / 起标题标签」，**每首歌最多 2 次 `deepseek-chat` 调用**，绝不使用 `deepseek-reasoner`，System Prompt 固定不变以命中前缀缓存。
+> **零 Token / 成本控制铁律**：`--offline-text` 模式全程 **0 次外部大模型 API 调用**；时间轴、毫秒数、`.ass` 全部由本地开源模型 + 确定性 Python 计算。开启在线润色时每首歌也硬性封顶最多 2 次 `deepseek-chat` 调用（`ApiBudget(2)`）。
+
+---
+
+## 一键拉取开源对齐权重（HuggingFace）
+
+微调权重托管在 HuggingFace 仓库 **`youxin484/song-mms-aligner`**（可通过环境变量 `KTV_HF_REPO` 覆盖镜像/自建仓库）：
+
+| 权重文件 | 定位 | 大小 | SHA256 |
+|---|---|---:|---|
+| `models/song-mms-v4.pt` | 全语种默认底座（`zh` / `en` / 通用回退） | 1,203.59 MB | `7A6A7DFFC04CF7152AB892B7C0071F75967B11A193D61DCC0F916B251A88ABFC` |
+| `models/song-mms-v5-ja.pt` | 日语专精权重（`language == "ja"` 自动路由） | 1,203.59 MB | `84169465D06CCED27BAF6D9933A079B5D9A91747A209671C57B3DED97D28A8F0` |
+
+### 方式 A：通过 `setup_windows.ps1` 一键装机并拉取权重
+
+```powershell
+# 自动安装 .venv + PyTorch CUDA 12.8 + 依赖，并在缺失时自动从 HuggingFace 下载 v4 / v5-ja 权重
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DownloadModels
+
+# 如需指定镜像或自定义仓库：
+$env:KTV_HF_REPO = "youxin484/song-mms-aligner"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DownloadModels
+```
+
+### 方式 B：用 Python 直接下载到 `models/`
+
+```powershell
+.\.venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; [hf_hub_download('youxin484/song-mms-aligner', f, local_dir='models') for f in ('song-mms-v4.pt', 'song-mms-v5-ja.pt')]"
+```
+
+---
+
+## 五顺位零 Token 歌词漏斗（Lyrics Funnel）
+
+为最大化真实原词命中率并避免乱码与双语叠字，流水线按严格优先级依次获取歌词：
+
+1. **`manual`（显式 `--lyrics`）**：用户提供的本地 UTF-8 纯文本或 LRC 文件；
+2. **`lrclib`（顺位 2a）**：LRCLIB 结构化/模糊查词（支持从视频标题/频道二次反推歌手与歌名）；
+3. **`netease`（顺位 2b）**：网易云音乐公开查词与原词轨 `lrc.lyric`（无需登录 Cookie，严格校验歌名/歌手重合度与时长误差，自动拒收伴奏/`纯音乐，请欣赏` 并清洗 `作词/作曲/编曲` 头部）；
+4. **`video_cc` / `video_desc`（顺位 3）**：原视频创作者软 CC 字幕（严禁自动字幕与异语种翻译轨）或简介歌词段（2-gram 声学重合度核验，过滤职员表与 CD 曲目表）；
+5. **`qwen3_asr` → `asr`（顺位 4/5）**：前 4 级均未命中时，先释放显存再调用本地 `Qwen/Qwen3-ASR-1.7B`（放在 `models/Qwen3-ASR-1.7B` 或通过 `KTV_QWEN3_ASR_DIR` 指定，按人声能量切分 `<= 25s` 乐句并锁定主唱语种防翻译漂移，完后立刻释放显存）对 Demucs 干声听写；本地未配置权重时优雅回退 Whisper（`asr`），并由火星文熔断器拦住不可用乱码。
+
+> `lrclib`、`netease`、`video_cc`、`video_desc` 均统一经过双语翻译行清洗（同时间戳双语去重 + 交替/整段翻译过滤，同时保留 J-Pop 零星英文副歌）。自动投稿门禁允许真实歌词源（`lrclib` / `netease` / `manual` / `video_cc` / `video_desc`）在 `mms_fa` + `0` 告警时排期外发，默认拦截纯听写稿（`asr` / `qwen3_asr`）。
 
 ---
 
@@ -71,11 +121,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 
-装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑测试。
+装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑全量测试（当前 **`317 passed`**）。
 
 | 环境变量 | 必需 | 说明 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | 选歌/改词时需要 | <https://platform.deepseek.com/> 申请；`--offline-text` 模式不需要 |
+| `KTV_HF_REPO` | 可选 | 对齐权重 HuggingFace 仓库（默认 `youxin484/song-mms-aligner`） |
+| `KTV_QWEN3_ASR_DIR` | 可选 | 本地 `Qwen3-ASR-1.7B` 目录（默认 `models/Qwen3-ASR-1.7B`，缺失时自动回退 Whisper） |
+| `KTV_BILI_LEDGER_PATH` | 可选 | B 站频道防重缓存/台账路径（默认 `.ktv_cache/bilibili_uploaded.json`） |
 | `BILIUP_BIN` | 可选 | 项目 `bin\` 缺少上传器时，可指定备用路径 |
 | `BILIUP_COOKIE` | 可选 | 等价于 `--biliup-cookie` |
 
@@ -235,4 +288,12 @@ Claude Desktop / 其他支持 MCP 的客户端配置片段：
 - 定时发布参数为 `--dtime`（小时），正数低于投稿端最低延时时自动校正，`--dtime 0` 为立即发布
 - 官方 MV → `--copyright 2 --source <视频链接>`（转载）
 - 本地视频 → `--copyright 1`（自制）
-- **默认不上传**，只有显式 `--upload` 才会上传；`--dry-run-upload` 只打印命令
+- **默认不上传**，只有显式 `--upload` 或 `--auto-upload-bili` 才会上传；`--dry-run-upload` 只打印命令
+
+---
+
+## 8. 开源协议与致谢（License & Acknowledgments）
+
+- **代码协议**：本仓库源代码遵循 [MIT License](LICENSE)。
+- **模型权重协议**：托管于 HuggingFace（`youxin484/song-mms-aligner`）的微调对齐权重 `song-mms-v4.pt` 与 `song-mms-v5-ja.pt` 遵循 **`CC BY-NC-SA 4.0`**，仅限非商业研究与个人学习使用。
+- **上游致谢**：Meta `MMS_FA`（TorchAudio）、Demucs、Whisper / `stable-ts`、Qwen3-ASR、GTSinger、NUS-48E、PJS + `pjs-manual-labels`、Ofuton-P、Oniku Kurumi、Namine Ritsu。

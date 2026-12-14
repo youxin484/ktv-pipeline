@@ -616,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-upload-bili", action="store_true",
                    help="全员点歌自动投稿 B 站（含频道防重、质量门禁、每日上限与错峰定时；失败不阻断 MP4 输出）")
     p.add_argument("--bili-ledger", default="",
-                   help="B 站防重缓存/台账路径（默认 D:\\ktv-pipeline\\cache\\bilibili_uploaded.json）")
+                   help="B 站防重缓存/台账路径（默认 .ktv_cache/bilibili_uploaded.json，可用 KTV_BILI_LEDGER_PATH 覆盖）")
     p.add_argument("--delay-hours", "--dtime", type=kp.nonnegative_int, default=3)
     p.add_argument("--tid", type=int, default=130)
     p.add_argument("--copyright", type=int, default=0, choices=[0, 1, 2],
