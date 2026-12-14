@@ -1,12 +1,60 @@
-# ktv-pipeline — 全本地零 Token KTV 逐字扫色字幕流水线
+# ktv-pipeline — Local Zero-Token KTV Word-Level Sweep Subtitle Pipeline / 全本地零 Token KTV 逐字扫色字幕流水线
 
-> **English Overview**
-> **ktv-pipeline** is a local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle generator for **Chinese (`zh`), Japanese (`ja` with automatic furigana ruby), and English (`en`)** music videos. Powered by Demucs vocal separation, fine-tuned dual-head **MMS_FA** singing-voice forced aligners (`song-mms-v4.pt` + Japanese specialist `song-mms-v5-ja.pt`, hosted on HuggingFace at [`xin33468/song-mms-aligner`](https://huggingface.co/xin33468/song-mms-aligner)), a **5-tier zero-token lyrics funnel** (manual → LRCLIB → NetEase Cloud Music → creator CC/description → local `Qwen3-ASR-1.7B` / Whisper), and a 7-stage deterministic timeline & ASS rendering engine.
-> - **Code License**: [MIT License](LICENSE)
-> - **Pretrained Weights License**: `CC BY-NC-SA 4.0` (non-commercial research & personal use; see HuggingFace model card)
-> - **Automated Tests**: `317 passed` (`pytest -q`)
+[English Documentation](#english-documentation) | [中文文档](#中文文档)
 
 ---
+
+## English Documentation
+
+### Quick Links
+- **GitHub Repository**: [https://github.com/youxin484/ktv-pipeline](https://github.com/youxin484/ktv-pipeline)
+- **HuggingFace Model Weights**: [https://huggingface.co/xin33468/song-mms-aligner](https://huggingface.co/xin33468/song-mms-aligner)
+- **Rendered KTV Demos (Bilibili)**: [https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
+
+### Overview & Key Highlights
+
+**ktv-pipeline** is a fully local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle pipeline for **Chinese (`zh`), Japanese (`ja`, with automatic furigana ruby), and English (`en`)** music videos. Give it a song name, video URL, or local video file to automatically produce a burned-in 1080p KTV MP4, cover frame, and reusable `.ass` subtitle file.
+
+- **Zero-Token End-to-End (`--offline-text`)**: 0 external LLM API calls. Offline heuristic MV scoring (relevance gate + modded/reverb/karaoke rejection), local Demucs vocal separation, local dual-head MMS_FA forced alignment, deterministic 7-stage timeline guardrails, and FFmpeg NVENC/x264 rendering.
+- **Dual-Head Singing-Voice Aligner + Automatic Language Routing (`v5-ja` / `v4`)**:
+  - `language == "ja"` → automatically routes to Japanese specialist **`models/song-mms-v5-ja.pt`** (Clean JA line-end MAE `223.48 → 206.85 ms`, absP95 `1533.2 → 1264.5 ms`; 5 real Japanese MVs mean confidence `0.4993 → 0.5233`, 0 warnings / 0 fallbacks).
+  - `zh` / `en` / other / fallback → automatically routes to trilingual base **`models/song-mms-v4.pt`** (locked 3,568-clip Stress equal-weight MAE `120.59 ms`, 8 real cross-lingual MVs 0 warnings / 0 fallbacks).
+  - Explicit `--aligner-ckpt <path|baseline>` always overrides auto-routing.
+- **5-Tier Zero-Token Lyrics Funnel**:
+  1. **`manual`** (`--lyrics`): user-supplied UTF-8 plain text or LRC file;
+  2. **`lrclib`** (Tier 2a): structured/fuzzy LRCLIB lookup with secondary `Artist - Title` extraction from video title/channel;
+  3. **`netease`** (Tier 2b): public NetEase Cloud Music search & original-language `lrc.lyric` track (no login cookies required; strict title/artist/duration validation, instrumental/credit stripping);
+  4. **`video_cc` / `video_desc`** (Tier 3): creator-uploaded soft CC subtitles (excluding auto-captions and foreign translations) or description lyrics verified by 2-gram acoustic overlap (rejecting credits & CD tracklists);
+  5. **`qwen3_asr` → `asr`** (Tier 4/5): local `Qwen/Qwen3-ASR-1.7B` on Demucs vocal stems (`<= 25s` energy-segmented phrases, dominant-language lock, immediate CUDA VRAM release) with graceful Whisper fallback and gibberish circuit breaker.
+  - All lyric sources pass unified bilingual translation filtering (same-timestamp dedup + alternating/block translation removal while preserving J-Pop English hooks), and ASS generation strictly enforces zero same-track (`KTV_UP` / `KTV_DOWN`) overlap.
+- **Quality & Reliability**: **`317 passed`** automated unit tests (`pytest -q`), MIT License for code ([LICENSE](LICENSE)), `CC BY-NC-SA 4.0` for pretrained weights on HuggingFace.
+
+### Quick Start (English)
+
+```powershell
+# 1. Install .venv + PyTorch CUDA 12.8 + locked dependencies and download v4 / v5-ja weights from HuggingFace
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DownloadModels
+
+# Or download pretrained weights directly with Python:
+.\.venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; [hf_hub_download('xin33468/song-mms-aligner', f, local_dir='models') for f in ('song-mms-v4.pt', 'song-mms-v5-ja.pt')]"
+
+# 2. Run zero-token KTV generation (automatic ja -> v5-ja, zh/en -> v4 routing)
+.\.venv\Scripts\python.exe auto_ktv.py "米津玄師 - KICK BACK" --offline-text
+.\.venv\Scripts\python.exe auto_ktv.py "周杰伦 - 晴天" --offline-text
+.\.venv\Scripts\python.exe auto_ktv.py "Michael Jackson - Thriller" --offline-text --ass-only
+
+# 3. Verify installation & run full unit test suite (317 tests)
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+---
+
+## 中文文档
+
+### 快捷链接
+- **GitHub 代码仓库**：[https://github.com/youxin484/ktv-pipeline](https://github.com/youxin484/ktv-pipeline)
+- **HuggingFace 模型权重**：[https://huggingface.co/xin33468/song-mms-aligner](https://huggingface.co/xin33468/song-mms-aligner)
+- **B站实测成品主页**：[https://space.bilibili.com/26684524](https://space.bilibili.com/26684524)
 
 输入**一个歌名**、**视频链接**或**本地视频**，全自动产出：
 
