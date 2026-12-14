@@ -1,7 +1,7 @@
 # ktv-pipeline — 全本地零 Token KTV 逐字扫色字幕流水线
 
 > **English Overview**
-> **ktv-pipeline** is a local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle generator for **Chinese (`zh`), Japanese (`ja` with automatic furigana ruby), and English (`en`)** music videos. Powered by Demucs vocal separation, fine-tuned dual-head **MMS_FA** singing-voice forced aligners (`song-mms-v4.pt` + Japanese specialist `song-mms-v5-ja.pt`, hosted on HuggingFace at [`youxin484/song-mms-aligner`](https://huggingface.co/youxin484/song-mms-aligner)), a **5-tier zero-token lyrics funnel** (manual → LRCLIB → NetEase Cloud Music → creator CC/description → local `Qwen3-ASR-1.7B` / Whisper), and a 7-stage deterministic timeline & ASS rendering engine.
+> **ktv-pipeline** is a local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle generator for **Chinese (`zh`), Japanese (`ja` with automatic furigana ruby), and English (`en`)** music videos. Powered by Demucs vocal separation, fine-tuned dual-head **MMS_FA** singing-voice forced aligners (`song-mms-v4.pt` + Japanese specialist `song-mms-v5-ja.pt`, hosted on HuggingFace at [`xin33468/song-mms-aligner`](https://huggingface.co/xin33468/song-mms-aligner)), a **5-tier zero-token lyrics funnel** (manual → LRCLIB → NetEase Cloud Music → creator CC/description → local `Qwen3-ASR-1.7B` / Whisper), and a 7-stage deterministic timeline & ASS rendering engine.
 > - **Code License**: [MIT License](LICENSE)
 > - **Pretrained Weights License**: `CC BY-NC-SA 4.0` (non-commercial research & personal use; see HuggingFace model card)
 > - **Automated Tests**: `317 passed` (`pytest -q`)
@@ -23,7 +23,7 @@
 
 ## 一键拉取开源对齐权重（HuggingFace）
 
-微调权重托管在 HuggingFace 仓库 **`youxin484/song-mms-aligner`**（可通过环境变量 `KTV_HF_REPO` 覆盖镜像/自建仓库）：
+微调权重托管在 HuggingFace 仓库 **`xin33468/song-mms-aligner`**（可通过环境变量 `KTV_HF_REPO` 覆盖镜像/自建仓库）：
 
 | 权重文件 | 定位 | 大小 | SHA256 |
 |---|---|---:|---|
@@ -37,14 +37,14 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DownloadModels
 
 # 如需指定镜像或自定义仓库：
-$env:KTV_HF_REPO = "youxin484/song-mms-aligner"
+$env:KTV_HF_REPO = "xin33468/song-mms-aligner"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DownloadModels
 ```
 
 ### 方式 B：用 Python 直接下载到 `models/`
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; [hf_hub_download('youxin484/song-mms-aligner', f, local_dir='models') for f in ('song-mms-v4.pt', 'song-mms-v5-ja.pt')]"
+.\.venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; [hf_hub_download('xin33468/song-mms-aligner', f, local_dir='models') for f in ('song-mms-v4.pt', 'song-mms-v5-ja.pt')]"
 ```
 
 ---
@@ -126,7 +126,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 | 环境变量 | 必需 | 说明 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | 选歌/改词时需要 | <https://platform.deepseek.com/> 申请；`--offline-text` 模式不需要 |
-| `KTV_HF_REPO` | 可选 | 对齐权重 HuggingFace 仓库（默认 `youxin484/song-mms-aligner`） |
+| `KTV_HF_REPO` | 可选 | 对齐权重 HuggingFace 仓库（默认 `xin33468/song-mms-aligner`） |
 | `KTV_QWEN3_ASR_DIR` | 可选 | 本地 `Qwen3-ASR-1.7B` 目录（默认 `models/Qwen3-ASR-1.7B`，缺失时自动回退 Whisper） |
 | `KTV_BILI_LEDGER_PATH` | 可选 | B 站频道防重缓存/台账路径（默认 `.ktv_cache/bilibili_uploaded.json`） |
 | `BILIUP_BIN` | 可选 | 项目 `bin\` 缺少上传器时，可指定备用路径 |
@@ -295,5 +295,5 @@ Claude Desktop / 其他支持 MCP 的客户端配置片段：
 ## 8. 开源协议与致谢（License & Acknowledgments）
 
 - **代码协议**：本仓库源代码遵循 [MIT License](LICENSE)。
-- **模型权重协议**：托管于 HuggingFace（`youxin484/song-mms-aligner`）的微调对齐权重 `song-mms-v4.pt` 与 `song-mms-v5-ja.pt` 遵循 **`CC BY-NC-SA 4.0`**，仅限非商业研究与个人学习使用。
+- **模型权重协议**：托管于 HuggingFace（`xin33468/song-mms-aligner`）的微调对齐权重 `song-mms-v4.pt` 与 `song-mms-v5-ja.pt` 遵循 **`CC BY-NC-SA 4.0`**，仅限非商业研究与个人学习使用。
 - **上游致谢**：Meta `MMS_FA`（TorchAudio）、Demucs、Whisper / `stable-ts`、Qwen3-ASR、GTSinger、NUS-48E、PJS + `pjs-manual-labels`、Ofuton-P、Oniku Kurumi、Namine Ritsu。

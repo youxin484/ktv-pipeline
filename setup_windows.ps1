@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [switch]$DownloadModels,
-    [string]$HfRepo = $(if ($env:KTV_HF_REPO) { $env:KTV_HF_REPO } else { 'youxin484/song-mms-aligner' })
+    [string]$HfRepo = $(if ($env:KTV_HF_REPO) { $env:KTV_HF_REPO } else { 'xin33468/song-mms-aligner' })
 )
 
 $ErrorActionPreference = 'Stop'
