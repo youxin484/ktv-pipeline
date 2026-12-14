@@ -39,6 +39,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+from urllib.parse import urlparse
 import urllib.request
 from pathlib import Path
 
@@ -579,6 +580,109 @@ def ytdlp_base():
     return [sys.executable, "-m", "yt_dlp"]
 
 
+BILI_DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_BILI_HTTP_BLOCK_RE = re.compile(r"HTTP Error\s*(?:403|567)\b|\b403:\s*Forbidden\b|\b567\b", re.IGNORECASE)
+
+
+def is_bilibili_url(url: str) -> bool:
+    """判断 URL 是否属于 B 站（bilibili.com 或 b23.tv）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    return host in {"bilibili.com", "b23.tv"} or host.endswith(".bilibili.com") or host.endswith(".b23.tv")
+
+
+def _is_bili_http_block(text: str) -> bool:
+    return bool(_BILI_HTTP_BLOCK_RE.search(str(text or "")))
+
+
+def _sanitize_netscape_field(value) -> str:
+    return str(value or "").replace("\r", "").replace("\n", "").replace("\t", "").strip()
+
+
+@contextmanager
+def bili_netscape_cookies_file(cookie_json_path: str | Path | None = None):
+    """只读解析本地 cookies.json 中的 cookie_info.cookies，生成临时 Netscape cookies.txt 并在退出时立即清理。"""
+    src = Path(cookie_json_path) if cookie_json_path else (
+        Path(default_biliup_cookie()) if default_biliup_cookie() else (PROJECT_ROOT / "cookies.json")
+    )
+    if not src.is_file():
+        yield None
+        return
+
+    lines = ["# Netscape HTTP Cookie File"]
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        raw_cookies = (data.get("cookie_info") or {}).get("cookies") or []
+        for item in raw_cookies:
+            if not isinstance(item, dict):
+                continue
+            name = _sanitize_netscape_field(item.get("name"))
+            val = item.get("value")
+            if not name or val is None:
+                continue
+            value = _sanitize_netscape_field(val)
+            domain = _sanitize_netscape_field(item.get("domain")) or ".bilibili.com"
+            include_subdomains = "TRUE" if domain.startswith(".") else "FALSE"
+            cookie_path = _sanitize_netscape_field(item.get("path")) or "/"
+            secure = "TRUE" if item.get("secure") else "FALSE"
+            try:
+                expires = max(0, int(item.get("expires") or 0))
+            except (TypeError, ValueError):
+                expires = 0
+            lines.append(f"{domain}\t{include_subdomains}\t{cookie_path}\t{secure}\t{expires}\t{name}\t{value}")
+    except Exception:
+        yield None
+        return
+
+    if len(lines) <= 1:
+        yield None
+        return
+
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="ktv-bili-ck-", suffix=".txt")
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+        yield tmp_path
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@contextmanager
+def ytdlp_site_args(url: str, cookies, *, cookie_json_path: str | Path | None = None):
+    """按站点返回 yt-dlp 附加参数：B 站自动附 Referer/桌面 UA 与临时 Netscape Cookie，其他站点保持原逻辑。"""
+    if not is_bilibili_url(url):
+        yield ytdlp_cookie_args(cookies)
+        return
+
+    extra = [
+        "--add-header", "Referer:https://www.bilibili.com/",
+        "--user-agent", BILI_DESKTOP_USER_AGENT,
+    ]
+    if cookies:
+        yield ["--cookies-from-browser", cookies, *extra]
+        return
+
+    with bili_netscape_cookies_file(cookie_json_path) as tmp_cookie:
+        if tmp_cookie is not None:
+            yield [*extra, "--cookies", str(tmp_cookie)]
+        else:
+            yield extra
+
+
 def ytdlp_cookie_args(cookies):
     """显式指定浏览器 Cookie 时优先使用；否则根目录有 Cookie 导出文件就自动挂载。"""
     if cookies:
@@ -648,27 +752,46 @@ def search_candidates(song: str, count: int, proxy, cookies):
 
 def probe_url_candidate(url: str, proxy, cookies) -> dict:
     """Fetch single-video metadata via yt-dlp without downloading (for direct URL mode)."""
-    cmd = ytdlp_base() + [
-        "--no-playlist",
-        "--dump-single-json",
-        "--skip-download",
-        "--no-warnings",
-    ]
-    if proxy:
-        cmd += ["--proxy", proxy]
-    cmd += ytdlp_cookie_args(cookies)
-    cmd += ytdlp_runtime_args()
-    cmd.append(url)
-    res = run_cmd(cmd, echo=False, check=False, timeout=45)
-    obj = None
-    for line in reversed(res.stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                obj = json.loads(line)
-                break
-            except json.JSONDecodeError:
-                continue
+    def _build_probe_cmd(site_args, extra=None):
+        cmd = ytdlp_base() + [
+            "--no-playlist",
+            "--dump-single-json",
+            "--skip-download",
+            "--no-warnings",
+        ]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += site_args
+        cmd += ytdlp_runtime_args()
+        if extra:
+            cmd += extra
+        cmd.append(url)
+        return cmd
+
+    def _parse_single_json(stdout: str):
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
+        return None
+
+    with ytdlp_site_args(url, cookies) as site_args:
+        res = run_cmd(_build_probe_cmd(site_args), echo=False, check=False, timeout=45)
+        obj = _parse_single_json(res.stdout)
+        if obj is None and is_bilibili_url(url) and _is_bili_http_block(res.tail):
+            res = run_cmd(
+                _build_probe_cmd(site_args, ["--retries", "3", "--fragment-retries", "3"]),
+                echo=False,
+                check=False,
+                timeout=60,
+            )
+            obj = _parse_single_json(res.stdout)
+
     if not isinstance(obj, dict):
         raise fail("yt-dlp 无法解析该链接（%s）。\n%s" % (url[:120], res.tail))
     vid = obj.get("id") or ""
@@ -1173,38 +1296,70 @@ def download_mv(cand, dest_dir: Path, proxy, cookies, max_height: int = 1080) ->
     if shutil.disk_usage(dest_dir).free < 10 * 1024**3:
         raise fail("下载盘剩余空间不足 10 GiB，已暂停新增下载")
     height_filter = f"[height<={max_height}]" if max_height else ""
-    cmd = ytdlp_base() + [
-        "--no-playlist",
-        "--no-warnings",
-        "--no-progress",
-        "-f",
-        f"bv*{height_filter}+ba/b{height_filter}",
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        str(dest_dir / "%(title).80s.%(ext)s"),
-        "--print",
-        "after_move:filepath",
-    ]
-    if max_height and int(max_height) > 0:
-        # 只取不超过该高度的最佳视频流，避免批量跑出 4K / 1.4GB 的大文件
-        cmd += ["-S", "res:%d" % int(max_height)]
-    if proxy:
-        cmd += ["--proxy", proxy]
-    cmd += ytdlp_cookie_args(cookies)
-    cmd += ytdlp_runtime_args()
     ffmpeg = which_tool("ffmpeg", "FFMPEG_BIN")
-    if ffmpeg:
-        cmd += ["--ffmpeg-location", ffmpeg]
-    cmd.append(cand["url"])
-    res = run_cmd(cmd, echo=True, check=False, timeout=300)
-    for line in reversed(res.stdout.splitlines()) if res.rc == 0 else ():
-        line = line.strip().strip('"')
-        if not line:
-            continue
-        p = Path(line)
-        if p.suffix.lower() in MEDIA_SUFFIX and p.exists():
-            return p
+
+    def _build_download_cmd(fmt: str, site_args, extra=None):
+        cmd = ytdlp_base() + [
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(dest_dir / "%(title).80s.%(ext)s"),
+            "--print",
+            "after_move:filepath",
+        ]
+        if max_height and int(max_height) > 0:
+            # 只取不超过该高度的最佳视频流，避免批量跑出 4K / 1.4GB 的大文件
+            cmd += ["-S", "res:%d" % int(max_height)]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += site_args
+        cmd += ytdlp_runtime_args()
+        if ffmpeg:
+            cmd += ["--ffmpeg-location", ffmpeg]
+        if extra:
+            cmd += extra
+        cmd.append(cand["url"])
+        return cmd
+
+    def _extract_media_path(res) -> Path | None:
+        for line in reversed(res.stdout.splitlines()) if res.rc == 0 else ():
+            line = line.strip().strip('"')
+            if not line:
+                continue
+            p = Path(line)
+            if p.suffix.lower() in MEDIA_SUFFIX and p.exists():
+                return p
+        return None
+
+    primary_fmt = f"bv*{height_filter}+ba/b{height_filter}"
+    fallback_fmt = f"b{height_filter}[ext=mp4]/bv*{height_filter}[ext=mp4]+ba[ext=m4a]/b{height_filter}/best"
+    is_bili = is_bilibili_url(cand["url"])
+    primary_extra = ["--http-chunk-size", "2M"] if is_bili else None
+    with ytdlp_site_args(cand["url"], cookies) as site_args:
+        res = run_cmd(_build_download_cmd(primary_fmt, site_args, primary_extra), echo=True, check=False, timeout=300)
+        found = _extract_media_path(res)
+        if found is not None:
+            return found
+        if is_bili and _is_bili_http_block(res.tail):
+            log("[提示] B站下载遇 403/567，自动切换兼容单流/mp4+m4a 格式并重试一次…")
+            res = run_cmd(
+                _build_download_cmd(
+                    fallback_fmt,
+                    site_args,
+                    ["--http-chunk-size", "1M", "--retries", "3", "--fragment-retries", "3", "--sleep-requests", "1"],
+                ),
+                echo=True,
+                check=False,
+                timeout=300,
+            )
+            found = _extract_media_path(res)
+            if found is not None:
+                return found
     raise fail("下载失败（yt-dlp 退出码 %s）：\n%s" % (res.rc, res.tail))
 
 
