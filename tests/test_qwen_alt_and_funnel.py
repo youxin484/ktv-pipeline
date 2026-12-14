@@ -161,13 +161,13 @@ def test_bili_dedup_blocks_asr_and_qwen3_asr_but_allows_cc_and_desc():
     assert bili_dedup.check_auto_upload_eligibility(
         lyrics_source="qwen3_asr", alignment="mms_fa", timeline_warnings=0,
     )[0] == "skipped_quality"
-    for allowed in ("lrclib", "manual", "video_cc", "video_desc"):
+    for allowed in ("lrclib", "netease", "manual", "video_cc", "video_desc"):
         assert bili_dedup.check_auto_upload_eligibility(
             lyrics_source=allowed, alignment="mms_fa", timeline_warnings=0,
         ) == (None, "")
 
 
-def _run_mocked_pipeline(monkeypatch, tmp_path, *, manual_lyrics=None, lrc_hit=None, video_hit=None, qwen_hit=None):
+def _run_mocked_pipeline(monkeypatch, tmp_path, *, manual_lyrics=None, lrc_hit=None, netease_hit=None, video_hit=None, qwen_hit=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     video = tmp_path / "mv.mp4"
     video.write_bytes(b"mp4")
@@ -198,6 +198,10 @@ def _run_mocked_pipeline(monkeypatch, tmp_path, *, manual_lyrics=None, lrc_hit=N
         order.append("lrclib")
         return lrc_hit if lrc_hit else (None, None)
 
+    def fake_netease(*a, **kw):
+        order.append("netease")
+        return netease_hit if netease_hit else (None, None)
+
     def fake_video(*a, **kw):
         order.append("video_cc_desc")
         return video_hit if video_hit else (None, None, "")
@@ -207,6 +211,7 @@ def _run_mocked_pipeline(monkeypatch, tmp_path, *, manual_lyrics=None, lrc_hit=N
         return qwen_hit
 
     monkeypatch.setattr(kp, "pick_lrc_text", fake_lrc)
+    monkeypatch.setattr(kp, "pick_netease_lyrics", fake_netease)
     monkeypatch.setattr(kp, "pick_video_lyrics", fake_video)
     monkeypatch.setattr(kp, "try_qwen3_vocals_asr", fake_qwen)
     monkeypatch.setattr(kp, "resolve_aligner_checkpoint", lambda **kw: None)
@@ -246,7 +251,7 @@ def test_four_tier_lyrics_funnel_priority_and_qwen3_fallback(monkeypatch, tmp_pa
     assert s1["lyrics_source"] == "manual" and m1["lyrics_source"] == "manual"
     assert o1 == []
 
-    # 顺位 2：LRCLIB 命中时，不走视频 CC/简介 或 Qwen3-ASR
+    # 顺位 2a：LRCLIB 命中时，不走网易云 / 视频 CC / Qwen3-ASR
     s2, m2, o2 = _run_mocked_pipeline(
         monkeypatch, tmp_path / "t2",
         lrc_hit=(sample_lines, {"source": "100/Test", "language": "en"}),
@@ -254,13 +259,21 @@ def test_four_tier_lyrics_funnel_priority_and_qwen3_fallback(monkeypatch, tmp_pa
     assert s2["lyrics_source"] == "lrclib" and m2["lyrics_source"] == "lrclib"
     assert o2 == ["lrclib"]
 
-    # 顺位 3：LRCLIB 未命中 → 视频 CC 软字幕命中，不走 Qwen3-ASR
+    # 顺位 2b：LRCLIB 未命中 → 网易云命中，不走视频 CC/简介 或 Qwen3-ASR
+    s2b, m2b, o2b = _run_mocked_pipeline(
+        monkeypatch, tmp_path / "t2b",
+        netease_hit=(sample_lines, {"source": "netease/12345/Test", "language": "en", "lrc_starts": [i * 3.0 for i in range(8)]}),
+    )
+    assert s2b["lyrics_source"] == "netease" and m2b["lyrics_source"] == "netease"
+    assert o2b == ["lrclib", "netease"]
+
+    # 顺位 3：LRCLIB + 网易云均未命中 → 视频 CC 软字幕命中，不走 Qwen3-ASR
     s3, m3, o3 = _run_mocked_pipeline(
         monkeypatch, tmp_path / "t3",
         video_hit=(sample_lines, {"source": "video_cc/en", "language": "en", "lrc_starts": [i * 3.0 for i in range(8)]}, "video_cc"),
     )
     assert s3["lyrics_source"] == "video_cc" and m3["lyrics_source"] == "video_cc"
-    assert o3 == ["lrclib", "video_cc_desc"]
+    assert o3 == ["lrclib", "netease", "video_cc_desc"]
 
     # 顺位 4a：前 3 顺位全未命中 → 调用 Qwen3-ASR，meta.json 记录 lyrics_source="qwen3_asr"
     qwen_lines = [{"text": ln, "start": i * 3.0, "end": i * 3.0 + 2.5, "language": "en"} for i, ln in enumerate(sample_lines, 1)]
@@ -269,12 +282,12 @@ def test_four_tier_lyrics_funnel_priority_and_qwen3_fallback(monkeypatch, tmp_pa
         qwen_hit={"lines": qwen_lines, "language": "en", "segments_count": 4, "peak_vram_mb": 4600.0, "elapsed_sec": 3.0},
     )
     assert s4["lyrics_source"] == "qwen3_asr" and m4["lyrics_source"] == "qwen3_asr"
-    assert o4 == ["lrclib", "video_cc_desc", "qwen3_asr"]
+    assert o4 == ["lrclib", "netease", "video_cc_desc", "qwen3_asr"]
 
     # 顺位 4b：Qwen3-ASR 不可用返回 None → 优雅回退原有 Whisper (lyrics_source="asr")
     s5, m5, o5 = _run_mocked_pipeline(monkeypatch, tmp_path / "t5", qwen_hit=None)
     assert s5["lyrics_source"] == "asr" and m5["lyrics_source"] == "asr"
-    assert o5 == ["lrclib", "video_cc_desc", "qwen3_asr"]
+    assert o5 == ["lrclib", "netease", "video_cc_desc", "qwen3_asr"]
 
 
 def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_preserves_jpop_hooks():
@@ -409,4 +422,72 @@ def test_build_ass_guarantees_zero_same_track_overlap():
         spans.sort()
         for (s1, e1), (s2, e2) in zip(spans, spans[1:]):
             assert e1 <= s2 + 1e-6, f"{style} overlap detected: {s1}-{e1} vs {s2}-{e2}"
+
+
+def test_netease_candidate_scoring_credit_stripping_instrumental_and_bilingual_filter(monkeypatch):
+    # 1) 精准命中：歌名+歌手+时长吻合
+    good = {"id": 1450716116, "name": "宝物", "artists": ["大島はるな"], "duration": 274.0}
+    sc_good = kp.score_netease_candidate(good, song="大島はるな 宝物", duration=272.0)
+    assert sc_good is not None and sc_good >= 0.90
+
+    # 2) 伴奏 / off vocal 拒收
+    off_vocal = {"id": 1450709766, "name": "宝物 (off vocal ver.)", "artists": ["大島はるな"], "duration": 274.0}
+    assert kp.score_netease_candidate(off_vocal, song="大島はるな 宝物", duration=272.0) is None
+
+    # 3) 时长严重不符拒收
+    wrong_dur = {"id": 999, "name": "宝物", "artists": ["大島はるな"], "duration": 140.0}
+    assert kp.score_netease_candidate(wrong_dur, song="大島はるな 宝物", duration=272.0) is None
+
+    # 4) 无关歌曲/错歌手拒收（如 結城アイラ 未来を開く鍵 绝不能匹配到 未来を開いて - 梶浦由記 或 眠りたい人のサプリ音楽）
+    wrong1 = {"id": 30413480, "name": "未来を開いて", "artists": ["梶浦由記"], "duration": 122.1}
+    wrong2 = {"id": 3334324124, "name": "未来を開く黄金の鍵", "artists": ["眠りたい人のサプリ音楽"], "duration": 250.0}
+    assert kp.score_netease_candidate(wrong1, song="結城アイラ 未来を開く鍵", duration=250.0) is None
+    assert kp.score_netease_candidate(wrong2, song="結城アイラ 未来を開く鍵", duration=250.0) is None
+
+    # 5) 纯音乐拒收
+    assert kp.parse_netease_lyric("[00:00.00]纯音乐，请欣赏") == ([], None)
+
+    # 6) 作词/作曲/编曲/JSON头部清洗 + 同时间戳双语过滤（支持 LRC 与纯文本）
+    raw_lrc = """
+{"t":0,"c":[{"tx":"作词: "},{"tx":"solfa"}]}
+[00:00.00] 作词 : solfa
+[00:01.00] 作曲 : ウミガメ
+[00:02.00] 编曲 : ウミガメ
+[00:03.00] Lyricist: solfa
+[00:16.00]おでこを撫でていく
+[00:16.00]Brushing gently across my forehead
+[00:22.00]すっと、心地良い風
+[00:22.05]A cool and comforting breeze
+[00:27.00]振り返る道
+[00:30.00]遠くの空も透き通る鮮やかさで
+[00:41.00]初めてづくしだよ
+[00:48.00]明日へ進む先も
+"""
+    lines, starts = kp.parse_netease_lyric(raw_lrc, language="ja")
+    assert len(lines) == 6 and starts == [16.0, 22.0, 27.0, 30.0, 41.0, 48.0]
+    assert lines[0] == "おでこを撫でていく"
+    assert not any("作词" in ln or "作曲" in ln or "Lyricist" in ln or "Brushing" in ln for ln in lines)
+
+    # 7) 无时间戳纯文本歌词也能解析
+    plain = "\n".join([
+        "作词：测试",
+        "作曲：测试",
+        "故事的小黄花 从出生那年就飘着",
+        "童年的荡秋千 随记忆一直晃到现在",
+        "吹着前奏望着天空 我想起花瓣试着掉落",
+        "为你翘课的那一天 花落的那一天",
+        "教室的那一间 我怎么看不见",
+        "消失的下雨天 我好想再淋一遍",
+    ])
+    p_lines, p_starts = kp.parse_netease_lyric(plain, language="zh")
+    assert len(p_lines) == 6 and p_starts is None
+    assert p_lines[0].startswith("故事的小黄花")
+
+    # 8) pick_netease_lyrics 端到端 mock 命中
+    monkeypatch.setattr(kp, "_netease_search", lambda q, **kw: [off_vocal, good])
+    monkeypatch.setattr(kp, "_netease_fetch_lyric", lambda sid, **kw: raw_lrc if sid == 1450716116 else "")
+    picked_lines, picked_meta = kp.pick_netease_lyrics("大島はるな 宝物", 272.0, language="ja")
+    assert picked_lines is not None and len(picked_lines) == 6
+    assert picked_meta["source"].startswith("netease/1450716116/")
+    assert picked_meta["artist"] == "大島はるな" and picked_meta["track"] == "宝物"
 

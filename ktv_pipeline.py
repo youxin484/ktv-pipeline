@@ -39,6 +39,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 from urllib.parse import urlparse
 import urllib.request
 from pathlib import Path
@@ -3637,6 +3638,296 @@ def filter_bilingual_translation_lines(
     return out_lines, out_starts, removed_total
 
 
+_NETEASE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://music.163.com/",
+}
+_NETEASE_INSTRUMENTAL_RE = re.compile(
+    r"纯音乐[，,\s]*(?:敬?请欣赏|请您欣赏)|没有填词的纯音乐|^\s*(?:pure\s+music|instrumental)\s*$",
+    re.I,
+)
+_NETEASE_NON_VOCAL_TITLE_RE = re.compile(
+    r"\b(?:off\s*vocal|instrumental|karaoke|inst\.?|bgm)\b|伴奏|纯音乐|カラオケ",
+    re.I,
+)
+_NETEASE_VARIANT_TITLE_RE = re.compile(
+    r"\b(?:remix|house\s+ver|dj|cover|live|acoustic|piano\s+ver|music\s+box|sped\s+up|slowed)\b|翻唱|现场版",
+    re.I,
+)
+_NETEASE_CREDIT_LINE_RE = re.compile(
+    r"^\s*(?:[\[\(（【]?\s*(?:"
+    r"作[词詞]|作[曲]|编[曲]|編[曲]|制[作]人|製[作]人|制[作]|製[作]|混[音]|录[音]|錄[音]|母[带帶]|"
+    r"吉[他]|贝[斯]|貝[斯]|鼓|键[盘盤]|弦[乐樂]|和[声聲]|合[声聲]|监[制製]|出[品]|发[行]|發[行]|"
+    r"企[划劃]|统[筹籌]|演[唱]|歌[手]?|原[唱]|翻[唱]|人[声聲]|配[唱]|声[乐樂]|策[划劃]|文[案]|"
+    r"封[面]|海[报報]|美[工]|题[字]|鸣[谢謝]|版[权權]|曲[绘繪]|调[校教]|調[校教]|[词詞]作|曲作|"
+    r"[词詞]|曲|SP|OP|"
+    r"lyricists?|lyrics?|words?|composers?|composed\s+by|music|arrangers?|arranged\s+by|arrangement|"
+    r"producers?|produced\s+by|vocals?|singer|mix(?:ing)?|master(?:ing)?|recording|guitar|bass|drums?|piano|strings|chorus"
+    r")\s*[\]\)）】]?\s*[:：/\-—])",
+    re.I,
+)
+_LRC_TS_TAG_RE = re.compile(r"\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]")
+_LRC_META_TAG_RE = re.compile(r"^\s*\[(?:ti|ar|al|by|offset|re|ve|length|id)\s*:[^\]]*\]\s*$", re.I)
+
+
+def _netease_search(query: str, *, limit: int = 6, timeout: int = 8) -> list[dict]:
+    """Query NetEase Cloud Music public search endpoint without cookies (hard 8s timeout)."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    body = urllib.parse.urlencode({"s": q, "type": "1", "limit": str(limit)}).encode("utf-8")
+    headers = {**_NETEASE_HEADERS, "Content-Type": "application/x-www-form-urlencoded"}
+    endpoints = (
+        "https://music.163.com/api/cloudsearch/pc",
+        "https://music.163.com/api/search/get",
+    )
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(data, dict) or int(data.get("code", -1)) != 200:
+                continue
+            result = data.get("result")
+            if not isinstance(result, dict):
+                continue
+            songs = result.get("songs") or []
+            out: list[dict] = []
+            for s in songs:
+                if not isinstance(s, dict) or not s.get("id"):
+                    continue
+                artists = [
+                    str(a.get("name") or "").strip()
+                    for a in (s.get("ar") or s.get("artists") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ]
+                dur_ms = s.get("dt") or s.get("duration") or 0
+                out.append({
+                    "id": int(s["id"]),
+                    "name": str(s.get("name") or "").strip(),
+                    "artists": artists,
+                    "duration": float(dur_ms) / 1000.0 if dur_ms else 0.0,
+                })
+            if out:
+                return out
+        except Exception as exc:
+            log("[网易云] 搜索接口异常（%s）：%s" % (url.rsplit("/", 1)[-1], exc), "提示")
+            continue
+    return []
+
+
+def _netease_fetch_lyric(song_id: int, *, timeout: int = 8) -> str:
+    """Fetch original-language lyric track (lrc.lyric only; never tlyric) from NetEase."""
+    url = f"https://music.163.com/api/song/lyric?id={int(song_id)}&lv=1&kv=1&tv=-1"
+    try:
+        req = urllib.request.Request(url, headers=_NETEASE_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return ""
+        lrc = data.get("lrc")
+        if not isinstance(lrc, dict):
+            return ""
+        return str(lrc.get("lyric") or "")
+    except Exception as exc:
+        log("[网易云] 歌词接口异常（id=%s）：%s" % (song_id, exc), "提示")
+        return ""
+
+
+def score_netease_candidate(
+    cand: dict,
+    *,
+    song: str,
+    duration: float,
+    video_title: str = "",
+    video_channel: str = "",
+) -> float | None:
+    """Strictly score a NetEase search candidate; returns None if title/artist/duration mismatch."""
+    name = str(cand.get("name") or "").strip()
+    if not name:
+        return None
+    artists_str = " ".join(str(a or "").strip() for a in (cand.get("artists") or []) if a)
+    song_norm = unicodedata.normalize("NFKC", str(song or "")).strip()
+
+    # 1) 拒绝伴奏/纯音乐/卡拉OK版本（除非用户主动搜了伴奏）
+    if _NETEASE_NON_VOCAL_TITLE_RE.search(name) and not _NETEASE_NON_VOCAL_TITLE_RE.search(song_norm):
+        return None
+
+    # 2) 时长硬门槛：与当前视频实际时长偏差过大直接拒收
+    cand_dur = float(cand.get("duration") or 0.0)
+    dur_score = 0.5
+    if duration and float(duration) > 0 and cand_dur > 0:
+        max_delta = min(45.0, max(25.0, float(duration) * 0.15))
+        diff = abs(cand_dur - float(duration))
+        if diff > max_delta:
+            return None
+        dur_score = max(0.0, 1.0 - diff / max_delta)
+
+    # 3) 歌名 + 歌手强相关性校验
+    cand_meta = {
+        "title": f"{artists_str} - {name}" if artists_str else name,
+        "channel": artists_str,
+    }
+    rel = mv_candidate_relevance(cand_meta, song_norm)
+    best_track_rel = float(rel["track_rel"])
+    best_artist_rel = float(rel["artist_rel"])
+
+    # 若原请求仅传歌名/URL，也可结合视频标题解析出的 (artist, track) 辅助校验
+    if video_title or video_channel:
+        vt_artist, vt_track = parse_artist_track_from_title(video_title, song=song_norm, channel=video_channel)
+        if vt_track:
+            alt_query = f"{vt_artist} - {vt_track}" if vt_artist else vt_track
+            alt_rel = mv_candidate_relevance(cand_meta, alt_query)
+            if alt_rel["track_rel"] > best_track_rel:
+                best_track_rel = float(alt_rel["track_rel"])
+                best_artist_rel = max(best_artist_rel, float(alt_rel["artist_rel"]))
+
+    if best_track_rel < 0.60:
+        return None
+
+    # 若用户显式指定了歌手（歌手 - 歌名），要求歌手也有合理重合
+    exp_artist, exp_track = parse_explicit_artist_track(song_norm)
+    if exp_artist and exp_track and best_artist_rel < 0.50:
+        return None
+
+    # 若网易云曲名是 Remix/Live/Cover 等衍生版且用户没搜该词，施加降权
+    variant_penalty = 0.35 if (
+        _NETEASE_VARIANT_TITLE_RE.search(name) and not _NETEASE_VARIANT_TITLE_RE.search(song_norm)
+    ) else 0.0
+
+    score = 0.55 * best_track_rel + 0.25 * best_artist_rel + 0.20 * dur_score - variant_penalty
+    return round(score, 4) if score >= 0.55 else None
+
+
+def parse_netease_lyric(
+    raw_lyric: str,
+    *,
+    language: str = "",
+    asr_text: str = "",
+) -> tuple[list[str], list[float] | None]:
+    """Parse NetEase lrc.lyric (synced LRC or plain text), strip credits & bilingual translations."""
+    raw = str(raw_lyric or "").strip()
+    if not raw or _NETEASE_INSTRUMENTAL_RE.search(raw):
+        return [], None
+
+    timed_rows: list[tuple[float, str]] = []
+    plain_rows: list[str] = []
+
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or _LRC_META_TAG_RE.match(s):
+            continue
+        # Skip NetEase JSON-formatted credit lines like {"t":0,"c":[{"tx":"作词: "}...]}
+        if s.startswith("{") and s.endswith("}"):
+            continue
+        ts_matches = list(_LRC_TS_TAG_RE.finditer(s))
+        body = _LRC_TS_TAG_RE.sub("", s).strip()
+        if not body or _NETEASE_INSTRUMENTAL_RE.search(body):
+            continue
+        if _NETEASE_CREDIT_LINE_RE.match(body) or _CC_STAGE_TAG_RE.match(body):
+            continue
+        if _sig_count(body) == 0:
+            continue
+        if ts_matches:
+            for m in ts_matches:
+                t_sec = int(m.group(1)) * 60.0 + float(m.group(2))
+                timed_rows.append((round(t_sec, 3), body))
+        else:
+            plain_rows.append(body)
+
+    if timed_rows:
+        timed_rows.sort(key=lambda item: item[0])
+        lines = [txt for _, txt in timed_rows]
+        starts: list[float] | None = [t0 for t0, _ in timed_rows]
+    else:
+        lines = plain_rows
+        starts = None
+
+    # 清理原词轨内可能混入的双语翻译行
+    lines, starts, _ = filter_bilingual_translation_lines(lines, starts=starts, language=language)
+
+    if len(lines) < 6 or sum(_sig_count(ln) for ln in lines) < 20:
+        return [], None
+
+    # 同语种时与初筛 ASR 做最低 bigram 重合度核验，防同名不同曲错配
+    joined = " ".join(lines)
+    if asr_text and _detect_text_lang(joined) and _detect_text_lang(joined) == _detect_text_lang(asr_text):
+        if _char_overlap_ratio(joined, asr_text) < 0.08:
+            return [], None
+
+    return lines, starts
+
+
+def pick_netease_lyrics(
+    song: str,
+    duration: float,
+    *,
+    language: str = "",
+    asr_text: str = "",
+    video_title: str = "",
+    video_channel: str = "",
+) -> tuple[list[str] | None, dict | None]:
+    """Tier 2b lyrics source: NetEase Cloud Music public search + original-language LRC."""
+    queries: list[str] = []
+    raw_song = str(song or "").strip()
+    if raw_song:
+        queries.append(raw_song)
+        stripped = _strip_query_bracket_gloss(raw_song)
+        if stripped and stripped.casefold() != raw_song.casefold():
+            queries.append(stripped)
+    if video_title or video_channel:
+        vt_artist, vt_track = parse_artist_track_from_title(video_title, song=raw_song, channel=video_channel)
+        if vt_artist and vt_track:
+            q_vt = f"{vt_artist} {vt_track}"
+            if q_vt.casefold() not in {x.casefold() for x in queries}:
+                queries.append(q_vt)
+
+    seen_ids: set[int] = set()
+    scored_cands: list[tuple[float, dict]] = []
+    for q in queries[:2]:
+        for cand in _netease_search(q, limit=6, timeout=8):
+            cid = int(cand["id"])
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            sc = score_netease_candidate(
+                cand, song=raw_song, duration=duration,
+                video_title=video_title, video_channel=video_channel,
+            )
+            if sc is not None:
+                scored_cands.append((sc, cand))
+        if scored_cands:
+            break
+
+    scored_cands.sort(key=lambda item: item[0], reverse=True)
+    for sc, cand in scored_cands[:3]:
+        raw_lrc = _netease_fetch_lyric(cand["id"], timeout=8)
+        if not raw_lrc:
+            continue
+        lines, starts = parse_netease_lyric(raw_lrc, language=language, asr_text=asr_text)
+        if not lines:
+            continue
+        detected = _detect_text_lang(" ".join(lines)) or language
+        artist_str = " / ".join(cand.get("artists") or [])
+        log("[网易云] 命中歌词 id=%d「%s - %s」（%d 行，评分 %.2f）"
+            % (cand["id"], cand["name"], artist_str or "?", len(lines), sc))
+        meta = {
+            "source": f"netease/{cand['id']}/{cand['name'][:40]}",
+            "language": detected,
+            "artist": artist_str,
+            "track": cand["name"],
+            "score": sc,
+        }
+        if starts is not None:
+            meta["lrc_starts"] = starts
+        return lines, meta
+
+    return None, None
+
+
 def _parse_vtt_or_srt_ts(ts: str) -> float:
     parts = ts.strip().replace(",", ".").split(":")
     if len(parts) == 3:
@@ -5625,10 +5916,23 @@ def _pipeline(args, *, budget=None) -> dict:
             )
 
     warnings = []
-    # 歌词 4 顺位漏斗：1) 显式 --lyrics → 2) LRCLIB → 3) 原视频 CC/简介歌词 → 4) Qwen3-ASR 干声听写（不可用回退 Whisper）
+    # 歌词 5 顺位漏斗：1) 显式 --lyrics → 2a) LRCLIB → 2b) 网易云公开歌词 → 3) 原视频 CC/简介 → 4) Qwen3-ASR → 5) Whisper
     lyrics_source_used = "manual" if lyrics_path else ("lrclib" if lrc_lines else "")
+    asr_ref_text = "".join(r["text"] for r in rough)
     if not lyrics_source_used and use_lrc:
-        asr_ref_text = "".join(r["text"] for r in rough)
+        ne_lines, ne_meta = pick_netease_lyrics(
+            song, duration,
+            language=lang_code, asr_text=asr_ref_text,
+            video_title=video_title_hint or video.stem,
+            video_channel=video_channel_hint,
+        )
+        if ne_lines:
+            lrc_lines, lrc_meta = ne_lines, ne_meta
+            lyrics_source_used = "netease"
+            if not args.language and (ne_meta or {}).get("language"):
+                lang_code = language_code(ne_meta["language"]) or lang_code
+
+    if not lyrics_source_used and use_lrc:
         vid_lines, vid_meta, vid_kind = pick_video_lyrics(
             source_url, args.proxy, args.cookies_from_browser,
             language=lang_code, asr_text=asr_ref_text, video_desc=video_desc_hint,
@@ -5670,8 +5974,8 @@ def _pipeline(args, *, budget=None) -> dict:
                 lang_code = "zh"
         if use_lrc and lyrics_source_used == "lrclib":
             lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
-        # 统一覆盖 lrclib / video_cc / video_desc 的双语翻译行清洗（同时间戳双语去重 + 交替/整段翻译过滤）
-        if lyrics_source_used in {"lrclib", "video_cc", "video_desc"}:
+        # 统一覆盖 lrclib / netease / video_cc / video_desc 的双语翻译行清洗（同时间戳双语去重 + 交替/整段翻译过滤）
+        if lyrics_source_used in {"lrclib", "netease", "video_cc", "video_desc"}:
             clean_lrc, clean_starts, dropped_bi = filter_bilingual_translation_lines(
                 lrc_lines,
                 starts=(lrc_meta or {}).get("lrc_starts"),
@@ -5691,7 +5995,7 @@ def _pipeline(args, *, budget=None) -> dict:
             for line, stamp in zip(fixed, starts):
                 if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
                     line["lrc_start"] = stamp
-        if use_lrc and lyrics_source_used == "lrclib":
+        if use_lrc and lyrics_source_used in {"lrclib", "netease"}:
             fixed = drop_lrc_title_credit(fixed, song)
         meta = default_meta(
             song, source_url, language=lang_code,
@@ -5793,7 +6097,7 @@ def _pipeline(args, *, budget=None) -> dict:
             skipped_markers = len(fixed) - len(ctc_fixed)
             if skipped_markers:
                 log("[对齐] MMS_FA 跳过 %d 行纯音乐符号（无可对齐音素）" % skipped_markers)
-            if lyrics_source_used == "lrclib":
+            if lyrics_source_used in {"lrclib", "netease"}:
                 split = split_merged_lrc(ctc_fixed, duration, lang_code, activity=activity, words=anchors)
                 if len(split) != len(ctc_fixed):
                     log(f"[LRC 拆句] {len(ctc_fixed)} 行 → {len(split)} 句")
