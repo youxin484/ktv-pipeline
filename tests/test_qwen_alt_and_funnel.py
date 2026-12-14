@@ -275,3 +275,138 @@ def test_four_tier_lyrics_funnel_priority_and_qwen3_fallback(monkeypatch, tmp_pa
     s5, m5, o5 = _run_mocked_pipeline(monkeypatch, tmp_path / "t5", qwen_hit=None)
     assert s5["lyrics_source"] == "asr" and m5["lyrics_source"] == "asr"
     assert o5 == ["lrclib", "video_cc_desc", "qwen3_asr"]
+
+
+def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_preserves_jpop_hooks():
+    # 1) 同时间戳（间隔 <= 0.15s）日英双语 LRC/CC 去重
+    same_ts_lines = [
+        "振り返る道 遠くの空も透き通る鮮やかさで",
+        "Looking back at the road, the distant sky is clear and vivid",
+        "明日へ進む先も 悲しみと不安交差する日も",
+        "Even on the path to tomorrow, even when sadness and anxiety cross",
+        "隣にいるよ どんな時も 手を取り合って",
+        "I am right next to you, holding hands at any time",
+        "君と僕 すべてが宝物",
+        "You and me, everything is a treasure",
+    ]
+    same_ts_starts = [10.0, 10.0, 15.2, 15.30, 20.5, 20.55, 25.0, 25.0]
+    cleaned, cleaned_starts, dropped = kp.filter_bilingual_translation_lines(
+        same_ts_lines, starts=same_ts_starts, language="ja"
+    )
+    assert dropped == 4
+    assert len(cleaned) == 4 and len(cleaned_starts) == 4
+    assert cleaned[0].startswith("振り返る道") and cleaned[-1].startswith("君と僕")
+    assert cleaned_starts == [10.0, 15.2, 20.5, 25.0]
+
+    # 2) 无时间戳交替日英双语 CC/简介（一行日语一行英文）
+    alt_lines = [
+        "夜空に浮かぶ星を見上げて",
+        "Looking up at the stars floating in the night sky",
+        "君の声を思い出していた",
+        "I was remembering your voice",
+        "遠い街の灯りが揺れる",
+        "The lights of the distant town are swaying",
+        "この手を伸ばせば届くかな",
+        "If I reach out this hand, will it reach you",
+        "変わらない想いを胸に抱いて",
+        "Holding unchanging feelings in my chest",
+    ]
+    c_alt, _, d_alt = kp.filter_bilingual_translation_lines(alt_lines, language="ja")
+    assert d_alt == 5 and len(c_alt) == 5
+    assert all(not ln.isascii() for ln in c_alt)
+
+    # 3) 整段日语后紧跟整段英文翻译（YouTube 简介常见双语段落）
+    ja_block = [
+        "夜空に浮かぶ星を見上げて",
+        "君の声を思い出していた",
+        "遠い街の灯りが揺れる",
+        "この手を伸ばせば届くかな",
+        "変わらない想いを胸に抱いて",
+        "明日へと歩いていくよ",
+    ]
+    en_block = [
+        "Looking up at the stars in the night sky",
+        "I kept remembering your gentle voice",
+        "The lights of the faraway town sway",
+        "Will it reach if I stretch out my hand",
+        "Holding these unchanging feelings close",
+        "I will keep walking toward tomorrow",
+    ]
+    c_blk, _, d_blk = kp.filter_bilingual_translation_lines(ja_block + en_block, language="ja")
+    assert d_blk == 6 and c_blk == ja_block
+
+    # 4) 正常 J-Pop 零星夹杂英文副歌短句绝不误删
+    jpop_lines = [
+        "努力 未来 a beautiful star",
+        "ランドリー今日はガラ空きでラッキーデイ",
+        "かったりい油汚れもこれでバイバイ",
+        "誰だ誰だ頭の中呼びかける声は",
+        "あれが欲しいこれが欲しいと歌っている",
+        "幸せになりたい楽して生きていたい",
+        "この手に掴みたいあなたのその胸の中",
+        "Oh yeah let's go!",
+        "ハッピーで埋め尽くしてレストインピースまで行こうぜ",
+        "いつか見た地獄もいいところ愛をばら撒いて",
+        "アイラブユー貶してくれ全部奪って笑ってくれマイハニー",
+        "Baby hold my hand",
+        "努力 未来 a beautiful star",
+        "なんか忘れちゃってんだ",
+    ]
+    c_jpop, _, d_jpop = kp.filter_bilingual_translation_lines(jpop_lines, language="ja")
+    assert d_jpop == 0 and c_jpop == jpop_lines
+
+
+def test_qwen3_lang_hint_and_description_tracklist_rejection():
+    ja_rough = [
+        {"text": "お手をなでてゆく"},
+        {"text": "すっと心地よい風"},
+        {"text": "振り返る道 遠くの空も透き通る鮮やかさで"},
+        {"text": "はじめて尽くしだよ"},
+    ]
+    assert kp._infer_qwen3_language_hint(ja_rough, fallback_lang="en") == "ja"
+
+    # Whisper 陷入重复幻觉时放手让 Qwen3 自动检测语种
+    stuck_rough = [{"text": "《流氓隊合作》"}] * 8 + [{"text": "今天演出"}] * 2
+    assert kp._infer_qwen3_language_hint(stuck_rough, fallback_lang="zh") == ""
+
+    # 简介里 CD 曲目表不得被误判成歌词
+    cd_tracklist = """
+<収録内容>
+CD2枚組 新曲1曲を含む計31曲収録
+【disc1 「white wind」】
+1 colorless wind / TVアニメ『sola』OPテーマ
+2 見上げるあの空で / TVアニメ『sola』グランドEDテーマ
+3 宵待雨月 / TVアニメ『sola』イメージソング
+4 残酷よ希望となれ / TVアニメ『アイドルマスター』挿入歌
+5 未来を開く鍵 / ゲーム主題歌
+6 優しい雨 / エンディングテーマ
+7 光の道 / オープニングテーマ
+8 夢の続き / イメージソング
+9 遠い記憶 / 挿入歌
+10 最後の歌 / 主題歌
+"""
+    assert kp.extract_lyrics_from_description(cd_tracklist, language="ja") == []
+
+
+def test_build_ass_guarantees_zero_same_track_overlap():
+    # 故意构造同轨（i=0 与 i=2 都在 KTV_UP，i=1 与 i=3 都在 KTV_DOWN）发生时间重叠的极端输入
+    entries = [
+        {"text": "第一句上轨超长", "trans": "", "start": 10.0, "end": 12.8, "chars": [(10.0, 12.8)] * 7},
+        {"text": "第二句下轨", "trans": "", "start": 10.5, "end": 12.5, "chars": [(10.5, 12.5)] * 5},
+        {"text": "第三句上轨紧贴", "trans": "", "start": 12.2, "end": 14.0, "chars": [(12.2, 14.0)] * 7},
+        {"text": "第四句下轨紧贴", "trans": "", "start": 12.3, "end": 14.5, "chars": [(12.3, 14.5)] * 7},
+    ]
+    ass = kp.build_ass(entries, mode="alternating", font="SimHei", font_size=56, lead=0.6, title="overlap-test")
+    by_style: dict[str, list[tuple[float, float]]] = {}
+    for ln in ass.splitlines():
+        if not ln.startswith("Dialogue:"):
+            continue
+        parts = ln.split(",", 9)
+        style = parts[3].strip()
+        if style in {"KTV_UP", "KTV_DOWN"}:
+            by_style.setdefault(style, []).append((kp._parse_ass_ts(parts[1]), kp._parse_ass_ts(parts[2])))
+    for style, spans in by_style.items():
+        spans.sort()
+        for (s1, e1), (s2, e2) in zip(spans, spans[1:]):
+            assert e1 <= s2 + 1e-6, f"{style} overlap detected: {s1}-{e1} vs {s2}-{e2}"
+

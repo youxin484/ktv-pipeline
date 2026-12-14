@@ -3378,7 +3378,8 @@ def read_manual_lyrics(path):
 _VIDEO_DESC_META_RE = re.compile(
     r"(?:https?://|www\.|youtu\.be/|twitter\.com|x\.com|instagram\.com|tiktok\.com|spotify\.com|music\.apple\.com"
     r"|provided\s+to\s+youtube|auto-generated\s+by\s+youtube|all\s+rights\s+reserved|subscribe|follow\s+(?:us|me|on)\b|(?:^|\s)@[A-Za-z0-9_.-]{2,}"
-    r"|^\s*(?:@|#|\d{1,2}:\d{2}\b|℗|©|▶|▼|■|●|※|http)"
+    r"|(?:収録内容|収録曲|トラックリスト|track\s*list|disc\s*\d|CD\s*\d+枚組|OPテーマ|EDテーマ|イメージソング|挿入歌|主題歌|エンディングテーマ|オープニングテーマ)"
+    r"|^\s*(?:@|#|\d{1,2}:\d{2}\b|\d{1,2}\s+.+\s*/\s*|\d{1,2}\.\s+|℗|©|▶|▼|■|●|※|http|<収録)"
     r"|^\s*(?:lyrics?|words?|music|composed?|arranged?|arrangement|vocal|vocals?|singer|mix(?:ing)?|master(?:ing)?|"
     r"director|movie|video|illust(?:ration)?|art(?:work)?|guitar|bass|drums?|piano|keyboard|prod(?:ucer|uced)?|"
     r"label|release|album|single|stream(?:ing)?|download|official|links?|credits?|staff|cast|"
@@ -3409,14 +3410,231 @@ def _detect_text_lang(text: str) -> str:
 
 
 def _char_overlap_ratio(cand_text: str, ref_text: str) -> float:
-    """Quick script-aware token/char overlap check against ASR reference."""
+    """Script-aware bigram overlap check against ASR reference (avoids false hits on common single kana)."""
     c_norm = re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", unicodedata.normalize("NFKC", cand_text or "").casefold())
     r_norm = re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", unicodedata.normalize("NFKC", ref_text or "").casefold())
     if len(c_norm) < 12 or len(r_norm) < 12:
         return 1.0
-    c_set = set(c_norm)
-    r_set = set(r_norm)
-    return len(c_set & r_set) / max(1, min(len(c_set), len(r_set)))
+    c_bg = {c_norm[i : i + 2] for i in range(len(c_norm) - 1)}
+    r_bg = {r_norm[i : i + 2] for i in range(len(r_norm) - 1)}
+    return len(c_bg & r_bg) / max(1, min(len(c_bg), len(r_bg)))
+
+
+def _classify_lyric_line_lang(text: str) -> str:
+    """Classify a single lyric line as 'ja', 'zh', 'en', 'mixed', or 'other'."""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not s:
+        return "other"
+    kana = len(re.findall(r"[\u3041-\u30fa\uff66-\uff9f]", s))
+    hanzi = len(re.findall(r"[\u3400-\u9fff]", s))
+    lat_words = re.findall(r"[A-Za-z]{2,}", s)
+    lat_chars = sum(len(w) for w in lat_words)
+    cjk_total = kana + hanzi
+    if cjk_total > 0 and lat_chars >= 4 and len(lat_words) >= 2:
+        # Genuine bilingual/code-switched single line (e.g. "努力 未来 a beautiful star")
+        return "mixed"
+    if kana > 0:
+        return "ja"
+    if hanzi > 0:
+        return "zh"
+    if lat_chars >= 2 or re.search(r"[A-Za-z]", s):
+        return "en"
+    return "other"
+
+
+def _infer_qwen3_language_hint(rough: list[dict], fallback_lang: str = "") -> str:
+    """Infer dominant singing language from Whisper rough lines to prevent Qwen3-ASR English translation drift."""
+    if not rough:
+        return language_code(fallback_lang) if fallback_lang else ""
+    kana = hanzi = lat = 0
+    norm_lines = []
+    for item in rough:
+        txt = str(item.get("text") or "").strip()
+        if not txt:
+            continue
+        norm_lines.append(re.sub(r"[\s\W_]+", "", txt.casefold()))
+        kana += len(re.findall(r"[\u3041-\u30fa\uff66-\uff9f]", txt))
+        hanzi += len(re.findall(r"[\u3400-\u9fff]", txt))
+        lat += len(re.findall(r"[A-Za-z]", txt))
+    # If Whisper fell into a severe repetition hallucination (e.g. repeating one phrase >40% of lines), let Qwen3 auto-detect
+    if len(norm_lines) >= 8:
+        counts: dict[str, int] = {}
+        for k in norm_lines:
+            if k:
+                counts[k] = counts.get(k, 0) + 1
+        if counts and max(counts.values()) / len(norm_lines) >= 0.45:
+            return ""
+    cjk = kana + hanzi
+    # Weight CJK chars ~2.2x vs single Latin letters so character counts are comparable
+    ja_score = (kana + hanzi) * 2.2 if kana >= max(4, int(cjk * 0.15)) else 0.0
+    zh_score = hanzi * 2.2 if (hanzi >= 6 and kana < max(4, int(cjk * 0.15))) else 0.0
+    en_score = float(lat)
+    total = ja_score + zh_score + en_score
+    if total <= 0:
+        return language_code(fallback_lang) if fallback_lang else ""
+    best_lang, best_val = max((("ja", ja_score), ("zh", zh_score), ("en", en_score)), key=lambda x: x[1])
+    if best_val / total >= 0.60:
+        return best_lang
+    return language_code(fallback_lang) if fallback_lang else ""
+
+
+def filter_bilingual_translation_lines(
+    lines: list[str],
+    *,
+    starts: list | None = None,
+    language: str = "",
+    same_ts_eps: float = 0.15,
+) -> tuple[list[str], list | None, int]:
+    """Strip bilingual translation lines from LRC / video CC / video description while preserving J-Pop English hooks.
+
+    Handles:
+      1) Same-timestamp bilingual pairs (|t_i - t_j| <= 0.15s with different languages): keep primary singing language.
+      2) Alternating bilingual lyrics (e.g., JA/EN or JA/ZH alternating lines) and appended full-song translation blocks.
+    """
+    if not lines or len(lines) < 2:
+        return list(lines or []), starts, 0
+
+    has_starts = isinstance(starts, list) and len(starts) == len(lines)
+    items = [
+        {
+            "text": str(lines[i]),
+            "start": starts[i] if has_starts else None,
+            "lang": _classify_lyric_line_lang(lines[i]),
+        }
+        for i in range(len(lines))
+    ]
+
+    # Determine primary singing language
+    counts = {"ja": 0, "zh": 0, "en": 0}
+    for it in items:
+        if it["lang"] in counts:
+            counts[it["lang"]] += 1
+    total_lang = sum(counts.values())
+    if total_lang == 0:
+        return list(lines), starts, 0
+
+    hint = language_code(language) if language else ""
+    if hint in counts and counts[hint] >= max(2, int(total_lang * 0.20)):
+        primary = hint
+    elif counts["ja"] >= max(3, int(total_lang * 0.25)) and counts["ja"] >= counts["zh"]:
+        # Japanese songs with bilingual EN/ZH translation always have distinctive kana lines
+        primary = "ja" if counts["ja"] >= counts["en"] * 0.6 else "en"
+    else:
+        primary = max(counts, key=counts.get)
+
+    def _matches_primary(line_lang: str) -> bool:
+        if line_lang in {primary, "mixed"}:
+            return True
+        # Kanji-only lines inside a Japanese song belong to Japanese (unless ZH is an explicit secondary translation language)
+        if primary == "ja" and line_lang == "zh" and counts["zh"] < max(4, int(total_lang * 0.25)):
+            return True
+        return False
+
+    removed_total = 0
+
+    # Pass 1: Same-timestamp bilingual deduplication (LRC / CC with synced timestamps)
+    if has_starts:
+        kept_p1 = []
+        i = 0
+        n = len(items)
+        while i < n:
+            ti = items[i]["start"]
+            if not isinstance(ti, (int, float)) or isinstance(ti, bool):
+                kept_p1.append(items[i])
+                i += 1
+                continue
+            j = i + 1
+            while j < n:
+                tj = items[j]["start"]
+                if isinstance(tj, (int, float)) and not isinstance(tj, bool) and abs(float(tj) - float(ti)) <= same_ts_eps:
+                    j += 1
+                else:
+                    break
+            group = items[i:j]
+            if len(group) >= 2:
+                langs_in_group = {g["lang"] for g in group if g["lang"] in {"ja", "zh", "en"}}
+                if len(langs_in_group) >= 2:
+                    pri_rows = [g for g in group if _matches_primary(g["lang"])]
+                    chosen = pri_rows if pri_rows else [group[0]]
+                    removed_total += len(group) - len(chosen)
+                    kept_p1.extend(chosen)
+                else:
+                    kept_p1.extend(group)
+            else:
+                kept_p1.extend(group)
+            i = j
+        items = kept_p1
+
+    # Pass 2: Alternating bilingual lines & appended full-song translation blocks
+    if len(items) >= 8:
+        n = len(items)
+        sec_candidates = [lg for lg in ("en", "zh", "ja") if lg != primary]
+        drop_indices: set[int] = set()
+        for sec in sec_candidates:
+            sec_idx = [idx for idx, it in enumerate(items) if it["lang"] == sec]
+            # For JA primary, kanji-only lines only count as ZH translation if there are substantial pure-ZH lines
+            if len(sec_idx) < 4 or (len(sec_idx) / n) < 0.25:
+                continue
+
+            # 2a) High-frequency alternating pattern (A/B/A/B...)
+            alt_pairs = 0
+            for idx in range(n - 1):
+                l1, l2 = items[idx]["lang"], items[idx + 1]["lang"]
+                if (_matches_primary(l1) and l2 == sec) or (l1 == sec and _matches_primary(l2)):
+                    alt_pairs += 1
+            if alt_pairs >= 4 and (alt_pairs / max(1, n - 1)) >= 0.35:
+                drop_indices.update(sec_idx)
+                continue
+
+            # 2b) Separate full-song / long-verse translation block (>= 6 contiguous secondary lines alongside >= 6 primary lines)
+            pri_runs = []
+            sec_runs = []
+            cur_p = 0
+            cur_s_start = None
+            cur_s_idxs: list[int] = []
+            for idx, it in enumerate(items):
+                lg = it["lang"]
+                if lg == sec:
+                    if cur_p:
+                        pri_runs.append(cur_p)
+                        cur_p = 0
+                    if cur_s_start is None:
+                        cur_s_start = idx
+                    cur_s_idxs.append(idx)
+                elif _matches_primary(lg):
+                    cur_p += 1
+                    if cur_s_idxs:
+                        sec_runs.append(list(cur_s_idxs))
+                        cur_s_idxs = []
+                        cur_s_start = None
+                else:
+                    # 'other' neutral line does not break an ongoing run
+                    pass
+            if cur_p:
+                pri_runs.append(cur_p)
+            if cur_s_idxs:
+                sec_runs.append(list(cur_s_idxs))
+
+            max_pri = max(pri_runs, default=0)
+            long_sec_runs = [run for run in sec_runs if len(run) >= 6]
+            if max_pri >= 6 and long_sec_runs:
+                for run in long_sec_runs:
+                    # Verify lines look like full translated sentences/verses (mean >= 3 units), not 1-word chants
+                    mean_units = sum(
+                        len(re.findall(r"[\u3400-\u9fff\u3040-\u30ff]", items[k]["text"]))
+                        + len(re.findall(r"[A-Za-z0-9']+", items[k]["text"]))
+                        for k in run
+                    ) / len(run)
+                    if mean_units >= 3.0:
+                        drop_indices.update(run)
+
+        if drop_indices and (len(items) - len(drop_indices)) >= 4:
+            removed_total += len(drop_indices)
+            items = [it for idx, it in enumerate(items) if idx not in drop_indices]
+
+    out_lines = [it["text"] for it in items]
+    out_starts = [it["start"] for it in items] if has_starts else starts
+    return out_lines, out_starts, removed_total
 
 
 def _parse_vtt_or_srt_ts(ts: str) -> float:
@@ -4963,13 +5181,72 @@ def build_ass(
             track_end[name] = display_end
         display_metadata.append((e, appear_start, start, end, event_start, style, display_end))
 
-    ass = "\n".join(lines) + "\n"
+    ass_lines = _enforce_ass_track_non_overlap(lines)
+    ass = "\n".join(ass_lines) + "\n"
     # Publish display metadata after rendering. Alignment never reads or writes
     # these ASS-only bounds, and the original cue and glyph times stay intact.
     for e, appear, start, end, event_start, style, display_end in display_metadata:
         e.update(appear_start=appear, sing_start=start, sing_end=end,
                  sweep_event_start=event_start, sweep_style=style, display_end=display_end)
     return ass
+
+
+def _parse_ass_ts(ts: str) -> float:
+    h, m, s = ts.strip().split(":")
+    return int(h) * 3600.0 + int(m) * 60.0 + float(s)
+
+
+def _enforce_ass_track_non_overlap(lines: list[str]) -> list[str]:
+    """Guarantee that no two Dialogue events on the same visual track (KTV_UP / KTV_DOWN / KTV_MAIN / etc.) overlap."""
+    track_map = {
+        "KTV_UP": "UP",
+        "KTV_UP_PRE": "UP",
+        "KTV_DOWN": "DOWN",
+        "KTV_DOWN_PRE": "DOWN",
+        "KTV_MAIN": "MAIN",
+        "KTV_MAIN_PRE": "MAIN",
+        "KTV_NEXT": "NEXT",
+        "KTV_TRANS": "TRANS",
+    }
+    parsed: list[tuple[int, str, float, float, list[str]]] = []
+    for idx, ln in enumerate(lines):
+        if not ln.startswith("Dialogue:"):
+            continue
+        parts = ln.split(",", 9)
+        if len(parts) < 10:
+            continue
+        track = track_map.get(parts[3].strip())
+        if not track:
+            continue
+        try:
+            s_t = _parse_ass_ts(parts[1])
+            e_t = _parse_ass_ts(parts[2])
+        except ValueError:
+            continue
+        parsed.append((idx, track, s_t, e_t, parts))
+
+    by_track: dict[str, list[tuple[int, float, float, list[str]]]] = {}
+    for idx, track, s_t, e_t, parts in parsed:
+        by_track.setdefault(track, []).append((idx, s_t, e_t, parts))
+
+    out = list(lines)
+    drop_idxs: set[int] = set()
+    for _track, events in by_track.items():
+        # Sort chronologically while preserving original emission order for ties
+        events.sort(key=lambda item: (item[1], item[0]))
+        for k in range(len(events) - 1):
+            idx_a, s_a, e_a, parts_a = events[k]
+            _idx_b, s_b, _e_b, parts_b = events[k + 1]
+            if e_a > s_b + 1e-6:
+                new_e = s_b
+                if new_e <= s_a + 1e-6:
+                    drop_idxs.add(idx_a)
+                else:
+                    parts_a[2] = parts_b[1]
+                    out[idx_a] = ",".join(parts_a)
+    if drop_idxs:
+        out = [ln for idx, ln in enumerate(out) if idx not in drop_idxs]
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -5366,9 +5643,10 @@ def _pipeline(args, *, budget=None) -> dict:
         # 顺位 4：先释放 Whisper 显存，再调用 Qwen3-ASR-1.7B 对 Demucs 干声听写；不可用时优雅回退 Whisper
         model = None
         release_cuda_memory()
+        qwen_lang_hint = args.language or _infer_qwen3_language_hint(rough, fallback_lang=lang_code)
         qwen_res = try_qwen3_vocals_asr(
             asr_audio,
-            language=args.language or "",
+            language=qwen_lang_hint,
             device=device,
             work_dir=work,
         )
@@ -5392,6 +5670,20 @@ def _pipeline(args, *, budget=None) -> dict:
                 lang_code = "zh"
         if use_lrc and lyrics_source_used == "lrclib":
             lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
+        # 统一覆盖 lrclib / video_cc / video_desc 的双语翻译行清洗（同时间戳双语去重 + 交替/整段翻译过滤）
+        if lyrics_source_used in {"lrclib", "video_cc", "video_desc"}:
+            clean_lrc, clean_starts, dropped_bi = filter_bilingual_translation_lines(
+                lrc_lines,
+                starts=(lrc_meta or {}).get("lrc_starts"),
+                language=lang_code,
+            )
+            if dropped_bi > 0 and clean_lrc:
+                log("[双语清洗] 从 %s 剔除 %d 行异语种翻译（保留 %d 行主唱原词）"
+                    % (lyrics_source_used, dropped_bi, len(clean_lrc)), "提示")
+                lrc_lines = clean_lrc
+                if isinstance(lrc_meta, dict) and clean_starts is not None:
+                    lrc_meta = dict(lrc_meta)
+                    lrc_meta["lrc_starts"] = clean_starts
         log("[信息] 使用歌词文本：%s" % (lrc_meta or {}).get("source", "?"))
         fixed = [{"text": t, "trans": ""} for t in lrc_lines]
         starts = (lrc_meta or {}).get("lrc_starts")
