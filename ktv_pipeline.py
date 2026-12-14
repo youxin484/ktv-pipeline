@@ -3347,6 +3347,372 @@ def read_manual_lyrics(path):
     return clean
 
 
+_VIDEO_DESC_META_RE = re.compile(
+    r"(?:https?://|www\.|youtu\.be/|twitter\.com|x\.com|instagram\.com|tiktok\.com|spotify\.com|music\.apple\.com"
+    r"|provided\s+to\s+youtube|auto-generated\s+by\s+youtube|all\s+rights\s+reserved|subscribe|follow\s+(?:us|me|on)\b|(?:^|\s)@[A-Za-z0-9_.-]{2,}"
+    r"|^\s*(?:@|#|\d{1,2}:\d{2}\b|℗|©|▶|▼|■|●|※|http)"
+    r"|^\s*(?:lyrics?|words?|music|composed?|arranged?|arrangement|vocal|vocals?|singer|mix(?:ing)?|master(?:ing)?|"
+    r"director|movie|video|illust(?:ration)?|art(?:work)?|guitar|bass|drums?|piano|keyboard|prod(?:ucer|uced)?|"
+    r"label|release|album|single|stream(?:ing)?|download|official|links?|credits?|staff|cast|"
+    r"作[词詞]|作[曲]|编[曲]|編[曲]|演[唱]|歌|混[音]|母[带帶]|吉[他]|贝[斯]|貝[斯]|制[作]|製[作]|发[行]|發[行]|"
+    r"監[督]|監[修]|動[画畫]|イ[ラ]スト|映[像]|出[演]|協[力]|提[供])\s*[:：\-—])",
+    re.I,
+)
+_VIDEO_DESC_LYRICS_HEADER_RE = re.compile(
+    r"^\s*(?:[\[【\(（]?\s*(?:lyrics?|歌词|歌詞)\s*[\]】\)）]?)\s*[:：\-—]*\s*$",
+    re.I,
+)
+_CC_STAGE_TAG_RE = re.compile(
+    r"^\s*[\[\(（【]\s*(?:music|applause|laughter|cheering|singing|instrumental|silence|音乐|掌声|笑声|伴奏|間奏|拍手|音楽)[^\]\)）】]*[\]\)）】]\s*$",
+    re.I,
+)
+
+
+def _detect_text_lang(text: str) -> str:
+    if re.search(r"[\u3041-\u30fa\uff66-\uff9f]", text):
+        return "ja"
+    cjk = len(re.findall(r"[\u3400-\u9fff]", text))
+    lat = len(re.findall(r"[A-Za-z]", text))
+    if cjk > 0 and cjk >= lat * 0.4:
+        return "zh"
+    if lat >= 12:
+        return "en"
+    return ""
+
+
+def _char_overlap_ratio(cand_text: str, ref_text: str) -> float:
+    """Quick script-aware token/char overlap check against ASR reference."""
+    c_norm = re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", unicodedata.normalize("NFKC", cand_text or "").casefold())
+    r_norm = re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", unicodedata.normalize("NFKC", ref_text or "").casefold())
+    if len(c_norm) < 12 or len(r_norm) < 12:
+        return 1.0
+    c_set = set(c_norm)
+    r_set = set(r_norm)
+    return len(c_set & r_set) / max(1, min(len(c_set), len(r_set)))
+
+
+def _parse_vtt_or_srt_ts(ts: str) -> float:
+    parts = ts.strip().replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60.0 + float(parts[1])
+    return 0.0
+
+
+def parse_cc_subtitle_cues(raw_text: str, ext: str = "vtt") -> list[tuple[float, str]]:
+    """Parse creator-uploaded JSON3 / VTT / SRT subtitle payload into (start_sec, text) cues."""
+    cues: list[tuple[float, str]] = []
+    text = str(raw_text or "").strip()
+    if not text:
+        return cues
+
+    fmt = (ext or "").lower()
+    if fmt == "json3" or text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            for ev in payload.get("events") or []:
+                segs = ev.get("segs") or []
+                body = "".join(str(s.get("utf8") or "") for s in segs if isinstance(s, dict))
+                body = re.sub(r"\s+", " ", body).strip()
+                if not body or _CC_STAGE_TAG_RE.match(body):
+                    continue
+                t0 = float(ev.get("tStartMs") or 0) / 1000.0
+                cues.append((t0, body))
+        except (ValueError, TypeError):
+            return []
+    else:
+        lines = text.splitlines()
+        i = 0
+        while i < len(lines):
+            ln = lines[i].strip()
+            if "-->" in ln:
+                start_str = ln.split("-->", 1)[0].strip().split()[0]
+                try:
+                    t0 = _parse_vtt_or_srt_ts(start_str)
+                except ValueError:
+                    t0 = 0.0
+                i += 1
+                buf = []
+                while i < len(lines) and lines[i].strip():
+                    seg = re.sub(r"<[^>]+>", "", lines[i]).strip()
+                    seg = re.sub(r"\{\\[^}]+\}", "", seg).strip()
+                    if seg and not _CC_STAGE_TAG_RE.match(seg):
+                        buf.append(seg)
+                    i += 1
+                joined = re.sub(r"\s+", " ", " ".join(buf)).strip()
+                if joined:
+                    cues.append((t0, joined))
+            i += 1
+
+    # Deduplicate consecutive identical cues and filter empty/symbol-only lines
+    deduped: list[tuple[float, str]] = []
+    for t0, body in cues:
+        cleaned = re.sub(r"[♪♫♬♩]+", "", body).strip()
+        if not cleaned or _sig_count(cleaned) == 0:
+            continue
+        if deduped and deduped[-1][1] == cleaned:
+            continue
+        deduped.append((round(t0, 3), cleaned))
+    return deduped
+
+
+def extract_lyrics_from_description(
+    description: str,
+    *,
+    language: str = "",
+    asr_text: str = "",
+) -> list[str]:
+    """Heuristically extract a clean lyric block from a video's description, filtering credits/links."""
+    desc = unicodedata.normalize("NFKC", str(description or "")).strip()
+    if not desc or len(desc) < 80:
+        return []
+
+    raw_lines = [ln.strip() for ln in desc.splitlines()]
+    target_lang = language_code(language) if language else ""
+
+    def _is_lyric_line(ln: str) -> bool:
+        if not ln or len(ln) > 90:
+            return False
+        if _VIDEO_DESC_LYRICS_HEADER_RE.match(ln):
+            return False
+        if _VIDEO_DESC_META_RE.search(ln):
+            return False
+        if _CC_STAGE_TAG_RE.match(ln):
+            return False
+        if re.search(r"[:：]\s*\S+", ln) and len(ln) <= 40:
+            # Short "Key: Value" credit lines
+            return False
+        sig = _sig_count(ln)
+        return sig >= 2
+
+    # 1) Prefer explicit "Lyrics / 歌詞 / 歌词" header section if present
+    header_candidates: list[list[str]] = []
+    for idx, ln in enumerate(raw_lines):
+        if _VIDEO_DESC_LYRICS_HEADER_RE.match(ln):
+            block: list[str] = []
+            blanks = 0
+            for sub in raw_lines[idx + 1 :]:
+                if not sub:
+                    blanks += 1
+                    if blanks >= 3 and len(block) >= 6:
+                        break
+                    continue
+                blanks = 0
+                if _VIDEO_DESC_META_RE.search(sub):
+                    if len(block) >= 6:
+                        break
+                    continue
+                if _is_lyric_line(sub):
+                    block.append(sub)
+            if len(block) >= 8:
+                header_candidates.append(block)
+
+    # 2) Otherwise scan contiguous lyric-like line clusters (allowing stanza single blank lines)
+    candidates: list[list[str]] = list(header_candidates)
+    if not candidates:
+        cur_block: list[str] = []
+        blanks = 0
+        for ln in raw_lines:
+            if not ln:
+                blanks += 1
+                if blanks >= 3:
+                    if len(cur_block) >= 10:
+                        candidates.append(cur_block)
+                    cur_block = []
+                continue
+            blanks = 0
+            if _is_lyric_line(ln):
+                cur_block.append(ln)
+            else:
+                if len(cur_block) >= 10:
+                    candidates.append(cur_block)
+                cur_block = []
+        if len(cur_block) >= 10:
+            candidates.append(cur_block)
+
+    if not candidates:
+        return []
+
+    best = max(candidates, key=len)
+    joined = " ".join(best)
+    if target_lang and _detect_text_lang(joined) and _detect_text_lang(joined) != target_lang:
+        # Don't accidentally pick an English bio or translation block for a Japanese/Chinese song
+        return []
+    if asr_text and _detect_text_lang(joined) == _detect_text_lang(asr_text):
+        if _char_overlap_ratio(joined, asr_text) < 0.12:
+            return []
+    return best
+
+
+def _fetch_video_metadata_json(source_url: str, proxy, cookies) -> dict | None:
+    if not source_url or not re.match(r"^https?://", str(source_url).strip(), flags=re.I):
+        return None
+    cmd = ytdlp_base() + [
+        "--skip-download",
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout", "12",
+    ]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    if cookies:
+        cmd += ["--cookies-from-browser", cookies]
+    cmd.append(source_url)
+    try:
+        res = run_cmd(cmd, echo=False, check=False, timeout=25)
+    except Exception:
+        return None
+    if res.rc != 0 or not res.stdout.strip():
+        return None
+    for ln in reversed(res.stdout.splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                data = json.loads(ln)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                continue
+    return None
+
+
+def _select_cc_track(subtitles: dict, language: str = "") -> tuple[str, dict] | tuple[None, None]:
+    """Select creator-uploaded soft CC subtitle track matching song language (never auto-captions)."""
+    if not isinstance(subtitles, dict) or not subtitles:
+        return None, None
+    target = language_code(language) if language else ""
+    keys = [str(k) for k in subtitles.keys() if not str(k).lower().startswith("live_chat")]
+    if not keys:
+        return None, None
+
+    matched_keys: list[str] = []
+    if target:
+        for k in keys:
+            kl = k.lower().replace("_", "-")
+            if kl == target or kl.startswith(target + "-"):
+                matched_keys.append(k)
+        # Strict match when song language is known: never pull an English translation sub for a JA/ZH song
+        if not matched_keys:
+            return None, None
+    elif len(keys) == 1:
+        matched_keys = keys
+    else:
+        return None, None
+
+    for lang_key in matched_keys:
+        tracks = subtitles.get(lang_key) or []
+        if not isinstance(tracks, list):
+            continue
+        by_ext = {str(t.get("ext") or "").lower(): t for t in tracks if isinstance(t, dict) and t.get("url")}
+        for pref in ("json3", "vtt", "srt"):
+            if pref in by_ext:
+                return lang_key, by_ext[pref]
+    return None, None
+
+
+def pick_video_lyrics(
+    source_url: str,
+    proxy=None,
+    cookies=None,
+    *,
+    language: str = "",
+    asr_text: str = "",
+    video_desc: str = "",
+) -> tuple[list[str] | None, dict | None, str]:
+    """Tier 3 lyrics extractor: creator CC soft subtitles first, then video description lyrics."""
+    meta = _fetch_video_metadata_json(source_url, proxy, cookies) if source_url else None
+    subtitles = (meta or {}).get("subtitles") or {}
+    desc_text = str((meta or {}).get("description") or video_desc or "").strip()
+
+    # 3a) Creator-uploaded CC soft subtitles (never automatic_captions)
+    lang_key, track = _select_cc_track(subtitles, language=language)
+    if track and track.get("url"):
+        try:
+            req = urllib.request.Request(
+                track["url"],
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw_sub = resp.read().decode("utf-8", errors="replace")
+            cues = parse_cc_subtitle_cues(raw_sub, ext=str(track.get("ext") or "vtt"))
+            lines = [text for _, text in cues]
+            starts = [t0 for t0, _ in cues]
+            if len(lines) >= 6:
+                joined = " ".join(lines)
+                if not asr_text or _detect_text_lang(joined) != _detect_text_lang(asr_text) or _char_overlap_ratio(joined, asr_text) >= 0.12:
+                    detected = language_code(lang_key) or _detect_text_lang(joined) or language
+                    log("[视频CC] 从原视频软字幕提取 %d 行歌词（轨 %s）" % (len(lines), lang_key))
+                    return lines, {
+                        "source": f"video_cc/{lang_key}",
+                        "language": detected,
+                        "lrc_starts": starts,
+                    }, "video_cc"
+        except Exception as exc:
+            log("[视频CC] 软字幕读取跳过：%s" % exc, "提示")
+
+    # 3b) Video description lyrics block
+    if desc_text:
+        desc_lines = extract_lyrics_from_description(desc_text, language=language, asr_text=asr_text)
+        if len(desc_lines) >= 8:
+            detected = _detect_text_lang(" ".join(desc_lines)) or language
+            log("[视频简介] 从原视频简介提取 %d 行歌词" % len(desc_lines))
+            return desc_lines, {
+                "source": "video_desc",
+                "language": detected,
+            }, "video_desc"
+
+    return None, None, ""
+
+
+def try_qwen3_vocals_asr(
+    audio_path: Path,
+    *,
+    language: str = "",
+    device: str = "cuda",
+    work_dir: Path | None = None,
+) -> dict | None:
+    """Tier 4 singing-voice ASR using local Qwen3-ASR-1.7B; returns None to gracefully fall back to Whisper."""
+    try:
+        import qwen_alt
+    except Exception as exc:
+        log("[Qwen3-ASR] 模块不可用，回退 Whisper：%s" % exc, "提示")
+        return None
+    if not qwen_alt.is_qwen3_available():
+        log("[Qwen3-ASR] 未检测到本地权重目录，回退原有 Whisper 听写", "提示")
+        return None
+    try:
+        emit("asr", "加载本地 Qwen3-ASR-1.7B 对 Demucs 干声听写…")
+        res = qwen_alt.transcribe_vocals_qwen3(
+            audio_path,
+            language=language or None,
+            device=device,
+            log_fn=lambda msg: log(msg),
+        )
+        lines = res.get("lines") or []
+        if not lines:
+            log("[Qwen3-ASR] 未识别出有效歌词，回退原有 Whisper 听写", "警告")
+            return None
+        log(
+            "[Qwen3-ASR] 听写完成：%d 行（%d 段乐句，语种 %s，峰值显存 %.0f MB，耗时 %.1fs）"
+            % (len(lines), res.get("segments_count", 0), res.get("language") or "?",
+               res.get("peak_vram_mb", 0.0), res.get("elapsed_sec", 0.0))
+        )
+        if work_dir:
+            try:
+                (work_dir / "lyrics_qwen3.txt").write_text(
+                    "\n".join("%d|%.2f-%.2f|%s" % (i, ln["start"], ln["end"], ln["text"]) for i, ln in enumerate(lines, 1)),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        return res
+    except Exception as exc:
+        log("[Qwen3-ASR] 听写失败，优雅回退原有 Whisper：%s" % exc, "警告")
+        return None
+
+
 _BILI_TITLE_PREFIX = "【KTV字幕】"
 _BILI_TITLE_SUFFIX_JA = "（逐字扫色·假名注音）"
 _BILI_TITLE_SUFFIX_DEFAULT = "（逐字扫色）"
@@ -4845,6 +5211,7 @@ def _pipeline(args, *, budget=None) -> dict:
 
     video_title_hint = ""
     video_channel_hint = ""
+    video_desc_hint = ""
     if args.video:
         video = Path(args.video).expanduser()
         if not video.exists():
@@ -4856,6 +5223,7 @@ def _pipeline(args, *, budget=None) -> dict:
                 side_data = json.loads(side.read_text(encoding="utf-8"))
                 video_title_hint = str(side_data.get("title") or "").strip()
                 video_channel_hint = str(side_data.get("channel") or "").strip()
+                video_desc_hint = str(side_data.get("description") or "").strip()
             except (OSError, ValueError, TypeError):
                 pass
         emit("video", "使用本地视频：%s（跳过搜索与下载）" % video.name)
@@ -4874,6 +5242,7 @@ def _pipeline(args, *, budget=None) -> dict:
         source_url = source_url or chosen["url"]
         video_title_hint = str(chosen.get("title") or "").strip()
         video_channel_hint = str(chosen.get("channel") or "").strip()
+        video_desc_hint = str(chosen.get("description") or "").strip()
         video = download_mv(chosen, Path(args.outdir) / "source", args.proxy, args.cookies_from_browser,
                              getattr(args, "max_height", 1080))
         emit("download", "已下载：%s" % video.name)
@@ -4951,8 +5320,39 @@ def _pipeline(args, *, budget=None) -> dict:
             )
 
     warnings = []
-    lyrics_source_used = "manual" if lyrics_path else "lrclib" if lrc_lines else "asr"
-    if use_lrc and not lrc_lines:
+    # 歌词 4 顺位漏斗：1) 显式 --lyrics → 2) LRCLIB → 3) 原视频 CC/简介歌词 → 4) Qwen3-ASR 干声听写（不可用回退 Whisper）
+    lyrics_source_used = "manual" if lyrics_path else ("lrclib" if lrc_lines else "")
+    if not lyrics_source_used and use_lrc:
+        asr_ref_text = "".join(r["text"] for r in rough)
+        vid_lines, vid_meta, vid_kind = pick_video_lyrics(
+            source_url, args.proxy, args.cookies_from_browser,
+            language=lang_code, asr_text=asr_ref_text, video_desc=video_desc_hint,
+        )
+        if vid_lines:
+            lrc_lines, lrc_meta = vid_lines, vid_meta
+            lyrics_source_used = vid_kind
+            if not args.language and (vid_meta or {}).get("language"):
+                lang_code = language_code(vid_meta["language"]) or lang_code
+
+    if not lyrics_source_used:
+        # 顺位 4：先释放 Whisper 显存，再调用 Qwen3-ASR-1.7B 对 Demucs 干声听写；不可用时优雅回退 Whisper
+        model = None
+        release_cuda_memory()
+        qwen_res = try_qwen3_vocals_asr(
+            asr_audio,
+            language=args.language or "",
+            device=device,
+            work_dir=work,
+        )
+        if qwen_res and qwen_res.get("lines"):
+            rough = qwen_res["lines"]
+            lyrics_source_used = "qwen3_asr"
+            if not args.language and qwen_res.get("language"):
+                lang_code = language_code(qwen_res["language"]) or lang_code
+        else:
+            lyrics_source_used = "asr"
+
+    if use_lrc and lyrics_source_used in {"asr", "qwen3_asr"}:
         warnings.append(ASR_LYRICS_WARNING)
         log(ASR_LYRICS_WARNING, "警告")
     lyrics_fallback_reason = ""
@@ -4962,16 +5362,16 @@ def _pipeline(args, *, budget=None) -> dict:
             if (not re.search(r"[\u3041-\u30fa\uff66-\uff9f]", text)
                     and len(re.findall(r"[\u3400-\u9fff]", text)) > sum(ch.isalpha() for ch in text) / 2):
                 lang_code = "zh"
-        if use_lrc:
+        if use_lrc and lyrics_source_used == "lrclib":
             lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
-        log("[信息] 使用歌词文本：%s" % lrc_meta.get("source", "?"))
+        log("[信息] 使用歌词文本：%s" % (lrc_meta or {}).get("source", "?"))
         fixed = [{"text": t, "trans": ""} for t in lrc_lines]
-        starts = lrc_meta.get("lrc_starts")
+        starts = (lrc_meta or {}).get("lrc_starts")
         if isinstance(starts, list) and len(starts) == len(fixed):
             for line, stamp in zip(fixed, starts):
                 if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
                     line["lrc_start"] = stamp
-        if use_lrc:
+        if use_lrc and lyrics_source_used == "lrclib":
             fixed = drop_lrc_title_credit(fixed, song)
         meta = default_meta(
             song, source_url, language=lang_code,
@@ -4984,7 +5384,7 @@ def _pipeline(args, *, budget=None) -> dict:
             video_title=video_title_hint, video_channel=video_channel_hint, lrc_meta=lrc_meta,
         )
         fixed = [{"text": ln["text"], "trans": ""} for ln in rough]
-        log("[离线] 跳过歌词模型调用，直接用 ASR 原文")
+        log("[离线] 跳过歌词模型调用，直接使用 %s 原文" % ("Qwen3-ASR" if lyrics_source_used == "qwen3_asr" else "ASR"))
     else:
         if deepseek_key_available():
             emit("api", "第 %d 次模型调用：校正歌词 + 生成投稿元数据" % (budget.calls + 1))
@@ -5019,7 +5419,7 @@ def _pipeline(args, *, budget=None) -> dict:
     fixed = drop_backing_lines(fixed, "歌词")
     if not fixed:
         raise fail("过滤伴唱后没有可对齐的歌词")
-    if lyrics_source_used == "asr":
+    if lyrics_source_used in {"asr", "qwen3_asr"}:
         gibberish_reason = detect_asr_gibberish([f["text"] for f in fixed], duration, lang_code)
         if gibberish_reason:
             log("[歌词熔断] %s" % gibberish_reason, "警告")

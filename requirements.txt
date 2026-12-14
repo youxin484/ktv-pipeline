@@ -11,6 +11,9 @@ demucs==4.1.0
 yt-dlp==2026.12.06
 yt-dlp-ejs==0.9.0
 shazamio==0.9.0
+transformers==5.27.1
+accelerate==1.16.0
+soundfile==0.14.0
 pytest==9.2.0
 
 # Dependencies resolved on Windows x64
@@ -18,10 +21,12 @@ aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
 aiohttp-retry==2.9.1
 aiosignal==1.4.0
+annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.1.0
 certifi==2026.10.23
+cffi==2.1.1
 charset-normalizer==3.5.2
 click==8.5.1
 colorama==0.4.6
@@ -40,9 +45,12 @@ iniconfig==2.3.1
 jaconv==0.5.0
 jinja2==3.1.6
 julius==0.2.8
+kernels==0.19.1
 lameenc==1.9.0
 llvmlite==0.50.0
+markdown-it-py==4.3.0
 markupsafe==3.0.3
+mdurl==0.1.2
 more-itertools==11.2.1
 mpmath==1.3.0
 multidict==7.2.1
@@ -52,20 +60,27 @@ openai-whisper==20250625
 packaging==26.4
 pluggy==1.7.0
 propcache==0.5.4
+psutil==7.2.2
+pycparser==3.12
 pydantic==2.14.4
 pydantic-core==2.50.5
 pygments==2.21.0
 pyyaml==6.0.3
 regex==2026.12.8
 requests==2.34.2
+rich==15.0.0
 safetensors==0.8.0
 setuptools==78.1.0
 shazamio-core==2.0.0
+shellingham==1.5.4
 sphn==0.2.1
 sympy==1.14.0
 tiktoken==0.14.0
+tokenizers==0.23.3
+tomlkit==0.15.3
 tqdm==4.70.1
 truststore==0.10.5
+typer==0.29.3
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 urllib3==2.8.0

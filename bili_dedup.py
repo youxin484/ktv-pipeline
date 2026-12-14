@@ -452,10 +452,11 @@ def check_auto_upload_eligibility(
     timeline_warnings: int,
     source_url: str = "",
 ) -> tuple[str | None, str]:
-    """Quality gate for automatic Bilibili uploads (allows bilibili.com/b23.tv sources)."""
+    """Quality gate for automatic Bilibili uploads (allows bilibili.com/b23.tv sources; blocks pure ASR)."""
     _ = source_url  # 保留参数兼容旧调用，站内视频允许加完 KTV 字幕后参与自动投稿（仍受频道防重保护）
-    if str(lyrics_source or "").strip().lower() == "asr":
-        return "skipped_quality", "未命中歌词库（纯 ASR），跳过自动投稿"
+    src_norm = str(lyrics_source or "").strip().lower()
+    if src_norm in {"asr", "qwen3_asr"}:
+        return "skipped_quality", f"未命中歌词库（纯听写 {src_norm}），跳过自动投稿"
     if str(alignment or "").strip().lower() != "mms_fa":
         return "skipped_quality", "未使用 MMS_FA 强制对齐，跳过自动投稿"
     if int(timeline_warnings or 0) > 0:
