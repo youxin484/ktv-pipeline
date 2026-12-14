@@ -705,29 +705,48 @@ def ytdlp_runtime_args():
     return ["--no-js-runtimes", *options] if options else []
 
 
+def _strip_query_bracket_gloss(song: str) -> str:
+    """Strip parenthetical/bracketed translations or subtitles like 'Rendezvous（幽会）' -> 'Rendezvous'."""
+    raw = str(song or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(r"\s*[\(（\[【][^()（）\[\]【】]*[\)）\]】]\s*", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—/｜|·,，")
+    return cleaned
+
+
 def search_candidates(song: str, count: int, proxy, cookies):
-    cmd = ytdlp_base() + [
-        "--flat-playlist",
-        "--dump-json",
-        "--skip-download",
-        "--no-warnings",
-        "ytsearch%d:%s" % (count, song),
-    ]
-    if proxy:
-        cmd += ["--proxy", proxy]
-    cmd += ytdlp_cookie_args(cookies)
-    cmd += ytdlp_runtime_args()
-    res = run_cmd(cmd, echo=False, check=False, timeout=60)
-    entries = []
-    for line in res.stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        entries.append(obj)
+    def _search_once(query: str):
+        cmd = ytdlp_base() + [
+            "--flat-playlist",
+            "--dump-json",
+            "--skip-download",
+            "--no-warnings",
+            "ytsearch%d:%s" % (count, query),
+        ]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += ytdlp_cookie_args(cookies)
+        cmd += ytdlp_runtime_args()
+        res = run_cmd(cmd, echo=False, check=False, timeout=60)
+        found = []
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            found.append(obj)
+        return found, res
+
+    entries, res = _search_once(song)
+    if not entries:
+        fallback_q = _strip_query_bracket_gloss(song)
+        if fallback_q and fallback_q.casefold() != str(song or "").strip().casefold():
+            log("[搜索] 原关键词「%s」无结果，自动去掉括号译名/副标题重试：%s" % (song, fallback_q), "提示")
+            entries, res = _search_once(fallback_q)
     if not entries:
         raise fail("yt-dlp 没搜到任何结果（关键词：%s）。\n%s\n换个关键词，或直接用 --video 指定本地文件。" % (song, res.tail))
 
@@ -974,12 +993,7 @@ def _group_relevance(tokens: list[str], target_norm: str, target_tokens: list[st
     return sum(hits) / total_w if total_w > 0 else 0.0
 
 
-def mv_candidate_relevance(cand: dict, song: str = "") -> dict:
-    """Measure how well a YouTube candidate matches the requested song title (and optional artist)."""
-    song_raw = unicodedata.normalize("NFKC", str(song or "")).strip()
-    if not song_raw:
-        return {"track_rel": 1.0, "artist_rel": 0.0, "relevant": True}
-
+def _mv_candidate_relevance_single(cand: dict, song_raw: str) -> dict:
     title_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", str(cand.get("title") or "")).casefold())
     channel_norm = _collapse_spelled_hyphens(unicodedata.normalize("NFKC", str(cand.get("channel") or "")).casefold())
     meta_norm = f"{title_norm} {channel_norm}".strip()
@@ -1051,6 +1065,20 @@ def mv_candidate_relevance(cand: dict, song: str = "") -> dict:
         "artist_rel": round(artist_rel, 4),
         "relevant": track_rel >= _MV_RELEVANCE_MIN,
     }
+
+
+def mv_candidate_relevance(cand: dict, song: str = "") -> dict:
+    """Measure how well a YouTube candidate matches the requested song title (and optional artist)."""
+    song_raw = unicodedata.normalize("NFKC", str(song or "")).strip()
+    if not song_raw:
+        return {"track_rel": 1.0, "artist_rel": 0.0, "relevant": True}
+    best = _mv_candidate_relevance_single(cand, song_raw)
+    stripped = unicodedata.normalize("NFKC", _strip_query_bracket_gloss(song)).strip()
+    if stripped and stripped.casefold() != song_raw.casefold():
+        alt = _mv_candidate_relevance_single(cand, stripped)
+        if (alt["track_rel"], alt["artist_rel"]) > (best["track_rel"], best["artist_rel"]):
+            return alt
+    return best
 
 
 def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:

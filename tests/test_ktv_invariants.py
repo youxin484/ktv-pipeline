@@ -1437,3 +1437,41 @@ def test_detect_asr_gibberish_blocks_hallucinations_and_allows_clean_lyrics():
 
     # 短合成单测片段（<90s）不触发长歌稀疏熔断
     assert ktv.detect_asr_gibberish(["hello world", "second line"], duration=12.0, language="en") is None
+
+
+def test_search_candidates_retries_without_bracket_gloss_and_matches_relevance(monkeypatch):
+    seen_queries = []
+
+    def fake_run_cmd(cmd, **kw):
+        q = next(x for x in cmd if str(x).startswith("ytsearch"))
+        seen_queries.append(q)
+        if "幽会" in q:
+            return SimpleNamespace(stdout="", tail="", rc=0)
+        return SimpleNamespace(
+            stdout=json.dumps({
+                "id": "abc12345678",
+                "title": "Artist - Rendezvous (Official Music Video)",
+                "duration": 210,
+                "channel": "Artist",
+                "url": "https://www.youtube.com/watch?v=abc12345678",
+            }) + "\n",
+            tail="",
+            rc=0,
+        )
+
+    monkeypatch.setattr(ktv, "ytdlp_base", lambda: ["yt-dlp"])
+    monkeypatch.setattr(ktv, "ytdlp_cookie_args", lambda *a: [])
+    monkeypatch.setattr(ktv, "ytdlp_runtime_args", lambda: [])
+    monkeypatch.setattr(ktv, "run_cmd", fake_run_cmd)
+
+    cands = ktv.search_candidates("Rendezvous（幽会）", 5, "", "")
+    assert seen_queries == ["ytsearch5:Rendezvous（幽会）", "ytsearch5:Rendezvous"]
+    assert len(cands) == 1 and cands[0]["id"] == "abc12345678"
+    # 相关性判定也兼容去掉括号译名后的主歌名，但绝不放行完全无关歌曲
+    rel_ok = ktv.mv_candidate_relevance(cands[0], "Rendezvous（夏日午后的幽会）")
+    assert rel_ok["relevant"] is True and rel_ok["track_rel"] == 1.0
+    rel_bad = ktv.mv_candidate_relevance(
+        {"title": "Artist - Completely Different Song (Official MV)", "channel": "Artist"},
+        "Rendezvous（幽会）",
+    )
+    assert rel_bad["relevant"] is False
