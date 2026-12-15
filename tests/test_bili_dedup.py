@@ -557,3 +557,141 @@ def test_bili_status_summary_classification_snapshot_and_cli_json(tmp_path, monk
     assert cli_out["total"] == 5
     assert cli_out["counts"]["abnormal"] == 2
 
+
+def test_upload_existing_reuse_dedup_cap_missing_and_human_approved(tmp_path, monkeypatch, capsys):
+    now_ts = 1_750_000_000
+    cookie = tmp_path / "cookies.json"
+    cookie.write_text("{}", encoding="utf-8")
+    ledger_path = tmp_path / "bilibili_uploaded.json"
+
+    def _mk_song_dir(name: str, meta_overrides: dict | None = None, *, with_mp4: bool = True, with_meta: bool = True) -> Path:
+        song_dir = tmp_path / "output" / name
+        work_dir = song_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if with_mp4:
+            (song_dir / f"{name}_KTV.mp4").write_bytes(b"rendered-mp4-bytes")
+            (song_dir / f"{name}_cover.jpg").write_bytes(b"jpg-bytes")
+        if with_meta:
+            payload = {
+                "song": name,
+                "source": f"https://www.youtube.com/watch?v={name[:11].ljust(11, 'x')}",
+                "language": "ja",
+                "lyrics_source": "lrclib",
+                "alignment": "mms_fa",
+                "timeline_warnings": [],
+                "bilibili": {
+                    "title": f"【KTV字幕】{name}（逐字扫色·假名注音）",
+                    "tags": ["KTV字幕", "逐字歌词"],
+                    "desc": "existing desc",
+                },
+            }
+            if meta_overrides:
+                payload.update(meta_overrides)
+            (work_dir / "meta.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return song_dir
+
+    # Never allow pipeline/download to be called during --upload-existing
+    monkeypatch.setattr(kp, "pipeline", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not re-render")))
+    monkeypatch.setattr(kp, "download_mv", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not re-download")))
+    monkeypatch.setattr(
+        bili_dedup,
+        "fetch_channel_archives",
+        lambda _ck: {
+            "mid": 99,
+            "sync_source": "channel_member",
+            "items": [
+                {
+                    "bvid": "BV1rev999999",
+                    "title": "【KTV字幕】AlreadyReviewing（逐字扫色·假名注音）",
+                    "song_key": bili_dedup.normalize_song_key("AlreadyReviewing"),
+                    "source_url": "https://www.youtube.com/watch?v=AlreadyRevi",
+                    "video_id": "yt:AlreadyRevi",
+                    "state": -1,
+                    "state_desc": "审核中",
+                    "scheduled_at": 0,
+                }
+            ],
+        },
+    )
+
+    upload_calls = []
+
+    def fake_upload(mp4, cover, meta, **kw):
+        upload_calls.append({"mp4": Path(mp4), "cover": Path(cover) if cover else None, "meta": meta, "kw": kw})
+        return {"uploaded": True, "bvid": f"BV1ok000000{len(upload_calls)}", "scheduled_at": kw.get("dtime_ts") or 0}
+
+    monkeypatch.setattr(kp, "upload_to_bilibili", fake_upload)
+
+    def _make_args(target, *, human_approved=False):
+        argv = [
+            "--upload-existing", str(target),
+            "--bili-ledger", str(ledger_path),
+            "--biliup-cookie", str(cookie),
+        ]
+        if human_approved:
+            argv.append("--human-approved")
+        return auto_ktv.build_parser().parse_args(argv)
+
+    # 1) 缺文件 / 缺 meta.json -> status=missing
+    missing_dir = _mk_song_dir("NoMp4Song", with_mp4=False, with_meta=True)
+    r_miss = auto_ktv.upload_existing_output(missing_dir, _make_args(missing_dir), now=now_ts)
+    assert r_miss["status"] == "missing" and r_miss["ok"] is False
+
+    no_meta_dir = _mk_song_dir("NoMetaSong", with_mp4=True, with_meta=False)
+    r_nometa = auto_ktv.upload_existing_output(no_meta_dir, _make_args(no_meta_dir), now=now_ts)
+    assert r_nometa["status"] == "missing" and r_nometa["ok"] is False
+
+    # 2) qwen3_asr + 非致命告警：无 --human-approved 时被门禁拦截；加 --human-approved 放行复用投稿并写回 meta.json
+    qwen_dir = _mk_song_dir("QwenDemo", {
+        "lyrics_source": "qwen3_asr",
+        "timeline_warnings": ["INV-3 minor warning"],
+    })
+    r_gate = auto_ktv.upload_existing_output(qwen_dir, _make_args(qwen_dir, human_approved=False), now=now_ts)
+    assert r_gate["status"] == "error" and "human-approved" in r_gate["reason"]
+    assert len(upload_calls) == 0
+
+    r_ok = auto_ktv.upload_existing_output(qwen_dir / "QwenDemo_KTV.mp4", _make_args(qwen_dir / "QwenDemo_KTV.mp4", human_approved=True), now=now_ts)
+    assert r_ok["ok"] is True
+    assert r_ok["status"] == "scheduled"
+    assert r_ok["bvid"] == "BV1ok0000001"
+    assert r_ok["schedule_time"] >= now_ts + bili_dedup.MIN_SCHEDULE_LEAD_SEC
+    assert len(upload_calls) == 1
+    assert upload_calls[0]["cover"] is not None and upload_calls[0]["cover"].name == "QwenDemo_cover.jpg"
+
+    saved_meta = json.loads((qwen_dir / "work" / "meta.json").read_text(encoding="utf-8"))
+    assert saved_meta["upload"]["bvid"] == "BV1ok0000001"
+    assert saved_meta["upload"]["human_approved"] is True
+    assert saved_meta["upload"]["reused_existing"] is True
+
+    # 3) 同一首歌再投 & 频道审核中稿件均命中 duplicate 拒重投
+    r_dup_local = auto_ktv.upload_existing_output(qwen_dir, _make_args(qwen_dir, human_approved=True), now=now_ts + 10)
+    assert r_dup_local["status"] == "duplicate" and r_dup_local["bvid"] == "BV1ok0000001"
+
+    rev_dir = _mk_song_dir("AlreadyReviewing")
+    r_dup_rev = auto_ktv.upload_existing_output(rev_dir, _make_args(rev_dir, human_approved=True), now=now_ts + 10)
+    assert r_dup_rev["status"] == "duplicate" and r_dup_rev["bvid"] == "BV1rev999999"
+    assert len(upload_calls) == 1
+
+    # 4) 达到每日投稿上限 -> status=cap_reached
+    fresh_dir = _mk_song_dir("FreshAfterCap")
+    monkeypatch.setenv("KTV_BILI_MAX_DAILY_UPLOADS", "1")
+    r_cap = auto_ktv.upload_existing_output(fresh_dir, _make_args(fresh_dir, human_approved=True), now=now_ts + 20)
+    assert r_cap["status"] == "cap_reached" and r_cap["ok"] is False
+    monkeypatch.delenv("KTV_BILI_MAX_DAILY_UPLOADS", raising=False)
+
+    # 5) CLI --upload-existing 输出单行结构化 JSON
+    capsys.readouterr()
+    rc = auto_ktv.main([
+        "--upload-existing", str(fresh_dir),
+        "--human-approved",
+        "--bili-ledger", str(ledger_path),
+        "--biliup-cookie", str(cookie),
+    ])
+    assert rc == 0
+    lines = [ln.strip() for ln in capsys.readouterr().out.splitlines() if ln.strip().startswith("{")]
+    assert lines
+    cli_res = json.loads(lines[-1])
+    assert cli_res["status"] == "scheduled"
+    assert cli_res["bvid"] == "BV1ok0000002"
+
+

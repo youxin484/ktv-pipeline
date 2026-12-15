@@ -832,6 +832,256 @@ def _run_song(song: str, args) -> dict:
     }
 
 
+def _resolve_existing_output(target: str | Path) -> tuple[Path | None, Path | None, Path | None, Path | None, str]:
+    """Locate (output_dir, mp4_path, meta_path, cover_path, error_msg) for --upload-existing without rendering."""
+    raw = str(target or "").strip()
+    if not raw:
+        return None, None, None, None, "未提供成品目录或 MP4 路径"
+    path = Path(raw).expanduser()
+    if not path.exists():
+        return None, None, None, None, "未找到指定的成品目录或 MP4 文件"
+
+    mp4_path: Path | None = None
+    if path.is_file():
+        if not path.name.lower().endswith("_ktv.mp4") or path.stat().st_size <= 0:
+            return None, None, None, None, "目标文件不是有效的非空 *_KTV.mp4 成品"
+        output_dir = path.parent
+        mp4_path = path
+    elif path.is_dir():
+        output_dir = path
+        cands = [
+            p for p in output_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.lower().endswith("_ktv.mp4") and p.stat().st_size > 0
+        ]
+        if not cands:
+            return None, None, None, None, "目标目录中未找到有效的 *_KTV.mp4 成品"
+        cands.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        mp4_path = cands[0]
+    else:
+        return None, None, None, None, "目标路径无效"
+
+    meta_path = output_dir / "work" / "meta.json"
+    if not meta_path.is_file():
+        alt_meta = output_dir / "meta.json"
+        meta_path = alt_meta if alt_meta.is_file() else None
+    if meta_path is None:
+        return None, None, None, None, "目标目录缺少 work/meta.json，无法复用投稿"
+
+    stem_base = re.sub(r"_ktv$", "", mp4_path.stem, flags=re.I)
+    cover_cand = mp4_path.with_name(f"{stem_base}_cover.jpg")
+    cover_path: Path | None = cover_cand if cover_cand.is_file() and cover_cand.stat().st_size > 0 else None
+    if cover_path is None:
+        covers = [
+            p for p in output_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.lower().endswith("_cover.jpg") and p.stat().st_size > 0
+        ]
+        if covers:
+            covers.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            cover_path = covers[0]
+
+    return output_dir, mp4_path, meta_path, cover_path, ""
+
+
+def upload_existing_output(target: str | Path, args, *, now: float | None = None) -> dict:
+    """Reuse an already-rendered *_KTV.mp4 + meta.json to upload directly to Bilibili (0-Token, zero re-render).
+
+    Returns a structured dict with keys: ok, status, bvid, schedule_time, song, title, reason.
+    status is one of: uploaded | scheduled | duplicate | cap_reached | missing | error.
+    """
+    now_ts = int(time.time() if now is None else now)
+    output_dir, mp4_path, meta_path, cover_path, err = _resolve_existing_output(target)
+    if err or mp4_path is None or meta_path is None:
+        return {
+            "ok": False,
+            "status": "missing",
+            "bvid": "",
+            "schedule_time": 0,
+            "song": "",
+            "title": "",
+            "reason": err or "缺少有效的 *_KTV.mp4 或 meta.json",
+        }
+
+    try:
+        meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta_data, dict):
+            raise ValueError("meta.json 格式无效")
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "status": "missing",
+            "bvid": "",
+            "schedule_time": 0,
+            "song": "",
+            "title": "",
+            "reason": f"读取 meta.json 失败：{exc}",
+        }
+
+    stem_base = re.sub(r"_ktv$", "", mp4_path.stem, flags=re.I)
+    song = str(meta_data.get("song") or stem_base or (output_dir.name if output_dir else "")).strip()
+    source_url = str(getattr(args, "source", "") or meta_data.get("source") or "").strip()
+    lang = str(meta_data.get("language") or getattr(args, "language", "") or "").strip()
+
+    if meta_data.get("aborted"):
+        return {
+            "ok": False,
+            "status": "error",
+            "bvid": "",
+            "schedule_time": 0,
+            "song": song,
+            "title": song,
+            "reason": str(meta_data.get("abort_reason") or "该成品已被熔断中止，不可投稿"),
+        }
+
+    default_bili = kp.default_meta(song, source_url, language=lang)
+    bili_meta = dict(meta_data.get("bilibili") or {})
+    if not str(bili_meta.get("title") or "").strip():
+        bili_meta["title"] = default_bili["title"]
+    bili_meta["title"] = str(bili_meta["title"]).strip()[:80]
+    if not bili_meta.get("tags"):
+        bili_meta["tags"] = default_bili["tags"]
+    if not str(bili_meta.get("desc") or "").strip():
+        bili_meta["desc"] = default_bili["desc"]
+
+    human_approved = bool(getattr(args, "human_approved", False))
+    if not human_approved:
+        raw_tw = meta_data.get("timeline_warnings") or []
+        tw_count = len(raw_tw) if isinstance(raw_tw, list) else int(raw_tw or 0)
+        skip_status, skip_reason = bili_dedup.check_auto_upload_eligibility(
+            lyrics_source=str(meta_data.get("lyrics_source") or ""),
+            alignment=str(meta_data.get("alignment") or ""),
+            timeline_warnings=tw_count,
+            source_url=source_url,
+        )
+        if skip_status:
+            return {
+                "ok": False,
+                "status": "error",
+                "bvid": "",
+                "schedule_time": 0,
+                "song": song,
+                "title": bili_meta["title"],
+                "reason": f"{skip_reason}（人工验收通过后可加 --human-approved 放行）",
+            }
+
+    ledger_path = Path(args.bili_ledger) if getattr(args, "bili_ledger", "") else bili_dedup.default_ledger_path()
+    ledger, sync_warn = bili_dedup.sync_channel_ledger(args.biliup_cookie, ledger_path, now=now_ts)
+    if sync_warn:
+        kp.log("[防重] %s" % sync_warn, "警告")
+
+    dup = bili_dedup.find_duplicate(ledger, song=song, title=bili_meta["title"], source_url=source_url)
+    if dup:
+        dup_bvid = str(dup.get("bvid") or "").strip()
+        dup_sched = int(dup.get("scheduled_at") or 0)
+        dup_label = " ".join(x for x in (dup_bvid, dup.get("title")) if x)
+        kp.log("[防重] 复用投稿命中已有稿件（%s）：%s" % (dup.get("matched_by"), dup_label), "提示")
+        return {
+            "ok": True,
+            "status": "duplicate",
+            "bvid": dup_bvid,
+            "schedule_time": dup_sched,
+            "song": song,
+            "title": bili_meta["title"],
+            "reason": "频道已收录该曲（%s），跳过重复投稿" % (dup_label or "重复稿件"),
+        }
+
+    max_daily = bili_dedup.max_daily_uploads_from_env()
+    today_count = bili_dedup.count_daily_auto_uploads(ledger, now=now_ts)
+    if today_count >= max_daily:
+        reason = "今日投稿已达上限（%d/%d）" % (today_count, max_daily)
+        kp.log("[限流] %s" % reason, "提示")
+        return {
+            "ok": False,
+            "status": "cap_reached",
+            "bvid": "",
+            "schedule_time": 0,
+            "song": song,
+            "title": bili_meta["title"],
+            "reason": reason,
+        }
+
+    scheduled_ts = bili_dedup.compute_staggered_schedule_ts(
+        ledger,
+        delay_hours=getattr(args, "delay_hours", 3),
+        now=now_ts,
+    )
+    effective_kind = args.copyright if getattr(args, "copyright", 0) in (1, 2) else (2 if source_url else 1)
+    if effective_kind == 2 and not source_url:
+        effective_kind = 1
+    kp.emit(
+        "upload",
+        "复用本地成品投稿 B 站（%s，排期 %s）"
+        % ("转载" if effective_kind == 2 else "自制", time.strftime("%m-%d %H:%M", time.localtime(scheduled_ts))),
+    )
+    try:
+        res = kp.upload_to_bilibili(
+            mp4_path,
+            cover_path,
+            bili_meta,
+            source_url=source_url,
+            tid=getattr(args, "tid", 130),
+            dtime=0,
+            dtime_ts=scheduled_ts,
+            cookie=args.biliup_cookie,
+            dry_run=False,
+            copyright=getattr(args, "copyright", 0),
+        )
+    except (Exception, SystemExit) as exc:
+        kp.log("[复用投稿] B 站投稿失败：%s" % exc, "警告")
+        return {
+            "ok": False,
+            "status": "error",
+            "bvid": "",
+            "schedule_time": 0,
+            "song": song,
+            "title": bili_meta["title"],
+            "reason": "B 站投稿失败，请稍后重试或联系管理员",
+        }
+
+    actual_ts = int(res.get("scheduled_at") or scheduled_ts or 0)
+    bvid = str(res.get("bvid") or "").strip()
+    if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+        bvid = ""
+    status = "scheduled" if actual_ts > now_ts else "uploaded"
+
+    bili_dedup.record_local_upload(
+        ledger_path,
+        song=song,
+        title=bili_meta["title"],
+        source_url=source_url,
+        bvid=bvid,
+        scheduled_at=actual_ts,
+        uploaded_at=now_ts,
+        auto=True,
+    )
+
+    meta_data["upload"] = {
+        "status": status,
+        "bvid": bvid,
+        "scheduled_at": actual_ts,
+        "uploaded_at": now_ts,
+        "human_approved": human_approved,
+        "reused_existing": True,
+    }
+    try:
+        tmp_meta = meta_path.with_suffix(meta_path.suffix + f".{os.getpid()}.tmp")
+        tmp_meta.write_text(json.dumps(meta_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+    except OSError:
+        pass
+
+    sched_text = time.strftime("%m-%d %H:%M", time.localtime(actual_ts)) if actual_ts > now_ts else ""
+    reason = f"已复用成品排期投稿（{sched_text}）" if status == "scheduled" else "已复用成品投稿成功"
+    return {
+        "ok": True,
+        "status": status,
+        "bvid": bvid,
+        "schedule_time": actual_ts,
+        "song": song,
+        "title": bili_meta["title"],
+        "reason": reason,
+    }
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -841,6 +1091,10 @@ def build_parser() -> argparse.ArgumentParser:
     input_type = p.add_mutually_exclusive_group()
     input_type.add_argument("--batch", default="", help="歌单文件：每行一首歌名（# 开头为注释）")
     input_type.add_argument("--video", default="", help="本地视频：给了就跳过搜索、下载与选片调用")
+    input_type.add_argument("--upload-existing", default="",
+                            help="复用已生成的 KTV 成品目录或 *_KTV.mp4 直接投稿 B 站（零重新生成，保留防重/限流/错峰排期）")
+    p.add_argument("--human-approved", action="store_true", default=False,
+                   help="配合 --upload-existing 使用：已人工验收通过，放行纯听写源与非致命时间轴告警拦截")
     p.add_argument("--ass-only", action="store_true", help="只生成并校验 ASS")
     p.add_argument("--source", default="", help="转载来源链接（默认取选中的 MV url）")
     p.add_argument("--title-hint", default="", help="用于输出文件名与标题的歌名提示")
@@ -923,6 +1177,11 @@ def upload_summary(up: dict) -> dict:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     kp._fix_console()
+
+    if getattr(args, "upload_existing", ""):
+        res = upload_existing_output(args.upload_existing, args)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("status") in {"uploaded", "scheduled", "duplicate"} else 1
 
     songs = []
     if args.batch:
