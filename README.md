@@ -1,6 +1,28 @@
 # ktv-pipeline — Local Zero-Token KTV Word-Level Sweep Subtitle Pipeline / 全本地零 Token KTV 逐字扫色字幕流水线
 
-[English Documentation](#english-documentation) | [中文文档](#中文文档)
+[![CI](https://github.com/youxin484/ktv-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/youxin484/ktv-pipeline/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![HuggingFace Model](https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-xin33468%2Fsong--mms--aligner-yellow)](https://huggingface.co/xin33468/song-mms-aligner)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+
+[English Documentation](#english-documentation) | [中文文档](#中文文档) | [Changelog](CHANGELOG.md)
+
+### Pipeline Architecture / 流水线架构概览
+
+```mermaid
+flowchart LR
+    IN["Input Source (Song / URL / Audio / Lyrics)"] --> MV["Offline MV Picker & Bili yt-dlp Guard"]
+    MV --> DEMUX["Demucs 16kHz Vocal Separation"]
+    DEMUX --> FUNNEL["5-Tier 0-Token Lyrics Funnel (manual / LRCLIB / NetEase / CC-Desc / Qwen3-ASR)"]
+    FUNNEL --> BREAKER["ASR Gibberish Breaker & Bilingual Split"]
+    BREAKER --> ROUTE{"Language Router"}
+    ROUTE -->|"ja"| V5["song-mms-v5-ja.pt (JA Specialist)"]
+    ROUTE -->|"zh / en / default"| V4["song-mms-v4.pt (Trilingual Base)"]
+    V5 --> DSP["7-Stage Guardrails + F0/Harmonic Tail Extension"]
+    V4 --> DSP
+    DSP --> ASS["Dual-Track ASS + Ruby + Optional Trans Sub-Track"]
+    ASS --> OUT["FFmpeg NVENC/x264 MP4 + Safe Cache Pruning"]
+```
 
 ---
 
@@ -16,19 +38,24 @@
 
 **ktv-pipeline** is a fully local, zero-token-capable end-to-end Karaoke (KTV) `\kf` word/character-level sweep subtitle pipeline for **Chinese (`zh`), Japanese (`ja`, with automatic furigana ruby), and English (`en`)** music videos. Give it a song name, video URL, or local video file to automatically produce a burned-in 1080p KTV MP4, cover frame, and reusable `.ass` subtitle file.
 
-- **Zero-Token End-to-End (`--offline-text`)**: 0 external LLM API calls. Offline heuristic MV scoring (relevance gate + modded/reverb/karaoke rejection), local Demucs vocal separation, local dual-head MMS_FA forced alignment, deterministic 7-stage timeline guardrails, and FFmpeg NVENC/x264 rendering.
+- **Zero-Token End-to-End (`--offline-text`)**: 0 external LLM API calls. Offline heuristic MV scoring (strict title/artist relevance gate + heavy rejection of `slowed / reverb / echo / nightcore / 8d / bass boosted / sped up / pitched / 1 hour / 10 hours / loop / karaoke` edits + Bilibili `Referer`/desktop UA/cookie HTTP 403/567 protection), local Demucs vocal separation, local dual-head MMS_FA forced alignment, deterministic 7-stage timeline guardrails, and FFmpeg NVENC/x264 rendering.
 - **Dual-Head Singing-Voice Aligner + Automatic Language Routing (`v5-ja` / `v4`)**:
   - `language == "ja"` → automatically routes to Japanese specialist **`models/song-mms-v5-ja.pt`** (Clean JA line-end MAE `223.48 → 206.85 ms`, absP95 `1533.2 → 1264.5 ms`; 5 real Japanese MVs mean confidence `0.4993 → 0.5233`, 0 warnings / 0 fallbacks).
   - `zh` / `en` / other / fallback → automatically routes to trilingual base **`models/song-mms-v4.pt`** (locked 3,568-clip Stress equal-weight MAE `120.59 ms`, 8 real cross-lingual MVs 0 warnings / 0 fallbacks).
   - Explicit `--aligner-ckpt <path|baseline>` always overrides auto-routing.
-- **5-Tier Zero-Token Lyrics Funnel**:
+- **F0 / Harmonic Sustained Vocal Tail Extension (Enabled by Default, `--no-tail-extend` to Disable)**:
+  - Zero-training DSP post-processing on Demucs 16kHz mono vocals that rescues sustained notes cut early by `boundary_head`. Tracks frame RMS + 80–880 Hz normalized autocorrelation harmonicity + pitch continuity, strictly bounded by `next_start - 0.08s` and `<= 2.5s`, rejecting breath noise and diffuse reverb. Verified on 8 real MVs (415 lines): `0 → 0` warnings while recovering up to `+0.96s` of genuine sustained vibrato tails.
+- **Optional `--bilingual` Dual-Track Subtitles (Off by Default)**:
+  - When enabled (`--bilingual`), pairs NetEase `tlyric.lyric` by timestamp or extracts parallel translations from LRCLIB / video CC without ever feeding translation text into the acoustic aligner. Renders a clean, non-overlapping static `Trans` sub-track below `KTV_DOWN` (clear of main lyrics & Japanese Ruby) and logs `bilingual_enabled` / `bilingual_lines_count` in `meta.json`.
+- **5-Tier Zero-Token Lyrics Funnel & Pure-ASR Gibberish Circuit Breaker**:
   1. **`manual`** (`--lyrics`): user-supplied UTF-8 plain text or LRC file;
   2. **`lrclib`** (Tier 2a): structured/fuzzy LRCLIB lookup with secondary `Artist - Title` extraction from video title/channel;
-  3. **`netease`** (Tier 2b): public NetEase Cloud Music search & original-language `lrc.lyric` track (no login cookies required; strict title/artist/duration validation, instrumental/credit stripping);
-  4. **`video_cc` / `video_desc`** (Tier 3): creator-uploaded soft CC subtitles (excluding auto-captions and foreign translations) or description lyrics verified by 2-gram acoustic overlap (rejecting credits & CD tracklists);
-  5. **`qwen3_asr` → `asr`** (Tier 4/5): local `Qwen/Qwen3-ASR-1.7B` on Demucs vocal stems (`<= 25s` energy-segmented phrases, dominant-language lock, immediate CUDA VRAM release) with graceful Whisper fallback and gibberish circuit breaker.
-  - All lyric sources pass unified bilingual translation filtering (same-timestamp dedup + alternating/block translation removal while preserving J-Pop English hooks), and ASS generation strictly enforces zero same-track (`KTV_UP` / `KTV_DOWN`) overlap.
-- **Quality & Reliability**: **`317 passed`** automated unit tests (`pytest -q`), MIT License for code ([LICENSE](LICENSE)), `CC BY-NC-SA 4.0` for pretrained weights on HuggingFace.
+  3. **`netease`** (Tier 2b): public NetEase Cloud Music search & original-language `lrc.lyric` (plus `tlyric.lyric` when `--bilingual` is set; no login cookies required);
+  4. **`video_cc` / `video_desc`** (Tier 3): creator-uploaded soft CC subtitles or description lyrics verified by 2-gram acoustic overlap;
+  5. **`qwen3_asr` → `asr`** (Tier 4/5): local `Qwen/Qwen3-ASR-1.7B` on Demucs vocal stems with graceful Whisper fallback and a pure-ASR gibberish circuit breaker (records explicit `abort_reason` in `work/meta.json` before aborting, while preserving normal multilingual mixed singing).
+- **Safe Automatic Cache Recycling (`--prune-cache`)**:
+  - Configurable LRU/TTL cleanup via `KTV_CACHE_TTL_DAYS` (default `14` days) and `KTV_CACHE_MAX_GB` (default `20` GB), plus standalone `python auto_ktv.py --prune-cache`. Hard-protected against ever touching rendered outputs (`*_KTV.mp4`, `*.ass`, `meta.json`), credentials, or `models/`.
+- **Quality & CI**: **`349 passed`** automated unit tests (`pytest -q`) with GitHub Actions CPU CI on `ubuntu-latest` (Python 3.12), MIT License for code ([LICENSE](LICENSE)), `CC BY-NC-SA 4.0` for pretrained weights on HuggingFace.
 
 ### Quick Start (English)
 
@@ -44,7 +71,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Dow
 .\.venv\Scripts\python.exe auto_ktv.py "周杰伦 - 晴天" --offline-text
 .\.venv\Scripts\python.exe auto_ktv.py "Michael Jackson - Thriller" --offline-text --ass-only
 
-# 3. Verify installation & run full unit test suite (317 tests)
+# Optional: enable bilingual Trans sub-track, disable F0 tail extension, or prune expired/excess cache
+.\.venv\Scripts\python.exe auto_ktv.py "YOASOBI - アイドル" --offline-text --bilingual
+.\.venv\Scripts\python.exe auto_ktv.py "米津玄師 - KICK BACK" --offline-text --no-tail-extend
+.\.venv\Scripts\python.exe auto_ktv.py --prune-cache
+
+# 3. Verify installation & run full unit test suite (349 tests)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
@@ -60,12 +92,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Dow
 
 输入**一个歌名**、**视频链接**或**本地视频**，全自动产出：
 
-1. 官方 MV（`yt-dlp` 离线相关性评分选片下载，或直接使用本地视频）
-2. **逐字双色扫色字幕**（`\kf` 卡拉OK 效果，Demucs 分离人声 + 双头 MMS_FA 强制对齐算毫秒级时间轴）
-3. 压制好的成品 `output/<歌名>_KTV.mp4` + 封面 `output/<歌名>_cover.jpg`
-4. 可选：频道防重 + 质量门禁 + 错峰定时自动投稿到 B 站（`biliup`）
+1. 官方 MV（`yt-dlp` 离线相关性评分选片下载，强降权/拒收混响、变速、Nightcore、8D、1 Hour/Loop 等二创魔改版；B 站链接自动附 `Referer` / 桌面 UA / 本地 Cookie 防 403/567）
+2. **逐字双色扫色字幕**（`\kf` 卡拉OK 效果，Demucs 分离人声 + 双头 MMS_FA 强制对齐 + F0 谐波拖音安全延展）
+3. 压制好的成品 `output/<歌名>_KTV.mp4` + 封面 `output/<歌名>_cover.jpg`（支持可选 `--bilingual` 独立 `Trans` 双语副轨）
+4. 可选：频道防重 + 质量门禁 + 错峰定时自动投稿到 B 站（`biliup`），以及 `--prune-cache` 缓存安全回收
 
-> **默认双行版式**使用 `alternating`，上下轨轮流扫色并强制保障同轨 0 重叠。日语汉字上方自动生成假名注音，可用 `--mode roll` 启用倒计时。
+> **默认双行版式**使用 `alternating`，上下轨轮流扫色并强制保障同轨 0 重叠。日语汉字上方自动生成假名注音，可用 `--bilingual` 在下行下方独立渲染无扫字 `Trans` 译文副轨，或用 `--mode roll` 启用倒计时。
 
 > **零 Token / 成本控制铁律**：`--offline-text` 模式全程 **0 次外部大模型 API 调用**；时间轴、毫秒数、`.ass` 全部由本地开源模型 + 确定性 Python 计算。开启在线润色时每首歌也硬性封顶最多 2 次 `deepseek-chat` 调用（`ApiBudget(2)`）。
 
@@ -140,7 +172,7 @@ v5-ja 基于 `data_v5`（在 `data_v4` 基础上新增 Ofuton-P 46 曲 / 406 切
 - 在锁定 3,568 条测试集上，日语干净句尾 MAE 由 **223.48 降至 206.85 ms**（`-16.63 ms`，absP95 由 **1533.2 降至 1264.5 ms**），日语压力句首由 **108.01 降至 99.15 ms**（`-8.86 ms`），中文基本持平；因英文干净句尾略退化（32.30 → 41.58 ms）故不覆盖全语种默认权重，而是专用于日语自动路由。
 - 在 5 首真实缓存日语 MV（《星と僕らと》《一番の宝物》《ライトダンス》《KICK BACK》《テレパシ》）实测中，全部 `0` 告警/`0` 回退，5 首平均置信度由 **0.4993 升至 0.5233**（《テレパシ》由 `0.2930` 升至 `0.3744`，《KICK BACK》由 `0.3040` 升至 `0.3350`），低置信句 `<0.25` 由 **54 降至 47**。
 
-七阶段时间轴依次处理干声证据、分段对齐、防漂移重对齐、塌缩修复、扫色平滑、全曲体检和 ASS 渲染。渲染支持随画幅调整画布和按字组定位假名注音，同轨尾字最多留黄 150 ms。
+七阶段时间轴依次处理干声证据、分段对齐、防漂移重对齐、塌缩修复、扫色平滑、**F0 谐波长拖音安全延展**、全曲体检和 ASS 渲染。渲染支持随画幅调整画布、按字组定位假名注音与可选 `--bilingual` 独立 `Trans` 译文副轨，同轨尾字最多留黄 150 ms。
 
 当前仍需留意强电音、背景人声采样和日语快速唱段。完整分语种评测、8 首真 MV 矩阵、Echo Gate 扫描与七阶段细节见[训练与评测文档](training/README.md)。
 
@@ -171,7 +203,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 
-装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑全量测试（当前 **`317 passed`**）。
+装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑全量测试（当前 **`349 passed`**，GitHub Actions CPU CI 自动验收）。
 
 | 环境变量 | 必需 | 说明 |
 |---|---|---|
@@ -179,6 +211,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 | `KTV_HF_REPO` | 可选 | 对齐权重 HuggingFace 仓库（默认 `xin33468/song-mms-aligner`） |
 | `KTV_QWEN3_ASR_DIR` | 可选 | 本地 `Qwen3-ASR-1.7B` 目录（默认 `models/Qwen3-ASR-1.7B`，缺失时自动回退 Whisper） |
 | `KTV_BILI_LEDGER_PATH` | 可选 | B 站频道防重缓存/台账路径（默认 `.ktv_cache/bilibili_uploaded.json`） |
+| `KTV_CACHE_TTL_DAYS` | 可选 | 下载缓存与中间临时目录过期天数（默认 `14`，设 `0` 关闭 TTL） |
+| `KTV_CACHE_MAX_GB` | 可选 | 下载缓存 LRU 容量上限 GB（默认 `20`，设 `0` 关闭上限回收） |
 | `BILIUP_BIN` | 可选 | 项目 `bin\` 缺少上传器时，可指定备用路径 |
 | `BILIUP_COOKIE` | 可选 | 等价于 `--biliup-cookie` |
 
@@ -245,6 +279,9 @@ python ktv_pipeline.py --video media\song.mp4 --dry-run-upload
 | `--video-encoder` | `auto` | `auto` 检测到 NVENC 就硬件编码，否则 `libx264` |
 | `--asr-model` | `medium` | 显存紧张用 `small`（12G 显存跑 medium 没问题） |
 | `--separate-vocals` | `auto_ktv.py` 默认开启 | 先分人声再识别。MMS_FA 对齐始终使用分离的人声 |
+| `--no-tail-extend` | 默认开启拖音延展 | 关闭长拖音句尾 F0/谐波持续性安全延展（默认开启，`meta.json` 记录延展统计） |
+| `--bilingual` | `False` | 开启双语字幕副轨：提取网易云 `tlyric` / LRCLIB / 视频 CC 并行译文，在主词下方独立渲染无扫字 `Trans` 副轨（译文不入声学对齐） |
+| `--prune-cache` | `False`（`auto_ktv.py`） | 独立触发下载缓存与中间临时目录安全回收（受 `KTV_CACHE_TTL_DAYS` / `KTV_CACHE_MAX_GB` 控制，严禁触碰成品与模型权重） |
 | `--language` | 自动 | 强制语言，如 `ja` / `en` / `ko` |
 | `--proxy` / `--cookies-from-browser` | 空 | 下载 MV 需要代理 / 需要登录态时用 |
 
@@ -286,7 +323,7 @@ output/<安全歌名>/        （直接跑 ktv_pipeline.py 时无这层子目录
 - `--offline-text` = **0 次调用**。
 - 默认时长上限为 600 秒。候选全被过滤时停止，下载、缓存命中和本地视频均在抽音频前用 ffprobe 复核。需要长片时可在命令行显式指定 `--max-duration 0` 取消上限。
 - 搜索、下载、单次 Demucs 分离分别限时 60、300、480 秒。下载目标盘可用空间低于 10 GiB 时拒绝新下载，仍可使用已缓存的视频。
-- `auto_ktv.py` 的下载缓存由 `--cache-downloads` 指定，默认 `.ktv_cache/downloads`，可单独联接到其他磁盘。v2 视频按最近使用时间淘汰，默认 20 GiB。正在使用的文件会保留至释放后再清理。
+- `auto_ktv.py` 的下载缓存由 `--cache-downloads` 指定，默认 `.ktv_cache/downloads`，可单独联接到其他磁盘。支持按 `KTV_CACHE_TTL_DAYS`（默认 14 天）与 `KTV_CACHE_MAX_GB`（默认 20 GiB）自动执行 TTL + LRU 回收，并可随时执行 `python auto_ktv.py --prune-cache` 手动清理；内置硬保护名单严禁删除成品（`*_KTV.mp4`、`*.ass`、`meta.json`）、凭据或 `models/` 权重。正在使用的文件会保留至释放后再清理。
 - 硬上限：`ApiBudget(2)`，第 3 次调用会直接报错「预算上限 2 次」。
 
 ---
