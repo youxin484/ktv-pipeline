@@ -34,7 +34,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
-          pip install pytest numpy pykakasi pypinyin pillow requests soundfile yt-dlp
+          pip install pytest numpy pykakasi pypinyin pillow requests soundfile yt-dlp shazamio transformers
 
       - name: Run full pytest suite
         run: python -m pytest -q

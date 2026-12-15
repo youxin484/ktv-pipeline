@@ -174,7 +174,10 @@ def _stub_run_song_env(monkeypatch, tmp_path, *, summary_overrides=None, source_
     video = tmp_path / "src.mp4"
     video.write_bytes(b"video")
     ledger_path = tmp_path / "bilibili_uploaded.json"
+    dummy_cookie = tmp_path / "dummy_cookies.json"
+    dummy_cookie.write_text("{}", encoding="utf-8")
 
+    monkeypatch.setattr(kp, "default_biliup_cookie", lambda: str(dummy_cookie))
     monkeypatch.setattr(auto_ktv, "resolve_video", lambda song, args, budget: (video, source_url, False))
     monkeypatch.setattr(auto_ktv, "trim_downloads", lambda *a, **kw: None)
 

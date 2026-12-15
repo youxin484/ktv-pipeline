@@ -139,6 +139,7 @@ def test_auto_ktv_direct_url_enforces_600s_limit_and_derives_song_title(tmp_path
         "duration": 172, "channel": "Suisei Channel", "url": "https://www.youtube.com/watch?v=8ZP5eqm4JqM",
     })
     monkeypatch.setattr(ktv, "download_mv", lambda cand, dest, p, c, h: fake_video)
+    monkeypatch.setattr(ktv, "require_tool", lambda name, *a, **k: name)
     monkeypatch.setattr(ktv, "run_cmd", lambda *a, **k: types.SimpleNamespace(stdout="1080\n", rc=0))
     captured = {}
 

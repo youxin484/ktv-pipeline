@@ -5234,19 +5234,44 @@ _pil_font_warned = set()
 PLAY_RES_X, PLAY_RES_Y = 1920, 1080
 
 
+_FALLBACK_SYSTEM_FONTS = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
+
 def _pil_font(font: str, size: int):
     key = (font.lower(), size)
     if key in _pil_font_cache:
         return _pil_font_cache[key]
     path = _FONT_FILES.get(font.lower())
     f = None
-    if path:
-        try:
-            from PIL import ImageFont
+    try:
+        from PIL import ImageFont
 
-            f = ImageFont.truetype(path, size)
-        except Exception:
-            f = None
+        if path:
+            try:
+                f = ImageFont.truetype(path, size)
+            except Exception:
+                f = None
+        if f is None:
+            for cand in _FALLBACK_SYSTEM_FONTS:
+                if os.path.isfile(cand):
+                    try:
+                        f = ImageFont.truetype(cand, size)
+                        break
+                    except Exception:
+                        continue
+        if f is None:
+            try:
+                f = ImageFont.load_default(size=size)
+            except TypeError:
+                f = None
+    except Exception:
+        f = None
     _pil_font_cache[key] = f
     return f
 
