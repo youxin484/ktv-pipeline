@@ -85,6 +85,14 @@ def default_ledger_path() -> Path:
     return HERE / ".ktv_cache" / "bilibili_uploaded.json"
 
 
+def default_status_summary_path(ledger_path: str | Path | None = None) -> Path:
+    env_path = _env_or_dotenv("KTV_BILI_STATUS_SUMMARY_PATH")
+    if env_path:
+        return Path(env_path)
+    base = Path(ledger_path) if ledger_path else default_ledger_path()
+    return base.parent / "bilibili_status_summary.json"
+
+
 def max_daily_uploads_from_env(default: int = DEFAULT_MAX_DAILY_UPLOADS) -> int:
     raw = os.environ.get("KTV_BILI_MAX_DAILY_UPLOADS", "").strip()
     if not raw:
@@ -247,6 +255,8 @@ def _fetch_member_archives(cookie_header: str, *, timeout: int = 15) -> list[dic
                 "source_url": source_url,
                 "video_id": extract_video_id(source_url),
                 "state": int(arc.get("state") or 0),
+                "state_desc": str(arc.get("state_desc") or "").strip(),
+                "reject_reason": str(arc.get("reject_reason") or "").strip(),
                 "scheduled_at": int(arc.get("dtime") or 0),
                 "uploaded_at": int(arc.get("ptime") or arc.get("ctime") or 0),
                 "origin": "channel_member",
@@ -288,6 +298,8 @@ def _fetch_public_space_archives(mid: int, cookie_header: str = "", *, timeout: 
                 "source_url": "",
                 "video_id": "",
                 "state": 0,
+                "state_desc": "开放浏览",
+                "reject_reason": "",
                 "scheduled_at": 0,
                 "uploaded_at": int(v.get("created") or 0),
                 "origin": "channel_public",
@@ -550,20 +562,210 @@ def record_local_upload(
     return ledger
 
 
+_ABNORMAL_STATE_CODES = frozenset({-2, -3, -4, -5, -7, -8, -11, -12, -14, -16, -20, -50, -100})
+_REVIEWING_STATE_CODES = frozenset({-1, -6, -9, -10, -13, -15, -30})
+_ABNORMAL_DESC_KEYWORDS = (
+    "退回", "锁定", "未通过", "打回", "驳回", "失败", "仅自见", "仅自己可见", "删除", "违规", "下架", "回收",
+)
+_REVIEWING_DESC_KEYWORDS = ("审核", "待审", "转码", "分发", "处理中")
+
+
+def _clean_text_field(value: str, limit: int = 120) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f\r\n]+", " ", str(value or "")).strip()
+    return s[:limit]
+
+
+def classify_archive_status(item: dict, *, now: float | None = None) -> tuple[str, str]:
+    """Classify a Bilibili archive record into published / scheduled / reviewing / abnormal + readable reason."""
+    now_ts = int(time.time() if now is None else now)
+    try:
+        state = int(item.get("state") or 0)
+    except (TypeError, ValueError):
+        state = 0
+    try:
+        scheduled_at = int(item.get("scheduled_at") or 0)
+    except (TypeError, ValueError):
+        scheduled_at = 0
+    state_desc = _clean_text_field(item.get("state_desc") or "", 60)
+    reject_reason = _clean_text_field(item.get("reject_reason") or "", 100)
+
+    def _combine_reason(default_label: str) -> str:
+        if state_desc and reject_reason and reject_reason not in state_desc:
+            return _clean_text_field(f"{state_desc}：{reject_reason}", 120)
+        return _clean_text_field(reject_reason or state_desc or default_label, 120)
+
+    if reject_reason or state in _ABNORMAL_STATE_CODES or any(k in state_desc for k in _ABNORMAL_DESC_KEYWORDS):
+        return "abnormal", _combine_reason(f"状态异常(state={state})")
+    if scheduled_at > now_ts or state == -40 or "定时" in state_desc:
+        return "scheduled", state_desc or "定时发布"
+    if state in _REVIEWING_STATE_CODES or any(k in state_desc for k in _REVIEWING_DESC_KEYWORDS):
+        return "reviewing", state_desc or "审核中"
+    if state == 0 or any(k in state_desc for k in ("开放浏览", "已发布", "已通过")):
+        return "published", state_desc or "开放浏览"
+    if state < 0:
+        return "abnormal", _combine_reason(f"状态异常(state={state})")
+    return "published", state_desc or "已发布"
+
+
+def build_status_summary(ledger: dict, *, now: float | None = None, warning: str = "") -> dict:
+    """Build a sanitized, credential-free status summary from synced channel archives."""
+    now_ts = int(time.time() if now is None else now)
+    counts = {"published": 0, "scheduled": 0, "reviewing": 0, "abnormal": 0}
+    abnormal_items: list[dict] = []
+    scheduled_items: list[dict] = []
+    reviewing_items: list[dict] = []
+
+    seen_bvids: set[str] = set()
+    for entry in ledger.get("channel_items") or []:
+        if not isinstance(entry, dict):
+            continue
+        bvid = str(entry.get("bvid") or "").strip()
+        if bvid and bvid in seen_bvids:
+            continue
+        if bvid:
+            seen_bvids.add(bvid)
+        title = _clean_text_field(entry.get("title") or entry.get("song") or "", 80)
+        song = _clean_text_field(strip_ktv_title_suffixes(title) or title, 60)
+        bucket, reason = classify_archive_status(entry, now=now_ts)
+        counts[bucket] += 1
+        if bucket == "abnormal":
+            abnormal_items.append({
+                "bvid": bvid,
+                "title": title,
+                "song": song,
+                "state": int(entry.get("state") or 0),
+                "state_desc": _clean_text_field(entry.get("state_desc") or "", 60),
+                "reject_reason": _clean_text_field(entry.get("reject_reason") or "", 100),
+                "reason": reason,
+                "uploaded_at": int(entry.get("uploaded_at") or 0),
+            })
+        elif bucket == "scheduled":
+            scheduled_items.append({
+                "bvid": bvid,
+                "title": title,
+                "song": song,
+                "scheduled_at": int(entry.get("scheduled_at") or 0),
+            })
+        elif bucket == "reviewing":
+            reviewing_items.append({
+                "bvid": bvid,
+                "title": title,
+                "song": song,
+                "state_desc": _clean_text_field(entry.get("state_desc") or reason, 60),
+            })
+
+    total = sum(counts.values())
+    return {
+        "version": 1,
+        "synced_at": int(ledger.get("synced_at") or 0),
+        "generated_at": now_ts,
+        "sync_source": str(ledger.get("sync_source") or ""),
+        "warning": _clean_text_field(warning, 160),
+        "total": total,
+        "counts": counts,
+        "abnormal_items": abnormal_items,
+        "scheduled_items": scheduled_items,
+        "reviewing_items": reviewing_items,
+    }
+
+
+def save_status_summary(
+    summary: dict,
+    summary_path: str | Path | None = None,
+    *,
+    ledger_path: str | Path | None = None,
+) -> Path:
+    """Persist sanitized Bilibili status snapshot atomically (zero credentials/cookies)."""
+    path = Path(summary_path) if summary_path else default_status_summary_path(ledger_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def audit_channel_status(
+    cookie_path: str | Path | None,
+    ledger_path: str | Path | None = None,
+    summary_path: str | Path | None = None,
+    *,
+    ttl_sec: int | None = None,
+    force: bool = False,
+    now: float | None = None,
+    fetcher: Callable | None = None,
+) -> dict:
+    """Read-only Bilibili archive status audit reusing TTL ledger cache and writing sanitized snapshot."""
+    ledger, warn = sync_channel_ledger(
+        cookie_path,
+        ledger_path,
+        ttl_sec=ttl_sec,
+        force=force,
+        now=now,
+        fetcher=fetcher,
+    )
+    summary = build_status_summary(ledger, now=now, warning=warn)
+    try:
+        save_status_summary(summary, summary_path, ledger_path=ledger_path)
+    except OSError:
+        pass
+    return summary
+
+
+def format_status_summary_text(summary: dict, *, max_abnormal: int = 8) -> str:
+    """Format a compact, sanitized human-readable status summary."""
+    counts = summary.get("counts") or {}
+    total = int(summary.get("total") or 0)
+    pub = int(counts.get("published") or 0)
+    sch = int(counts.get("scheduled") or 0)
+    rev = int(counts.get("reviewing") or 0)
+    abn = int(counts.get("abnormal") or 0)
+    lines = [
+        f"【B站投稿状态摘要】总计 {total}（已发布 {pub} / 定时 {sch} / 审核中 {rev} / 异常 {abn}）"
+    ]
+    abnormal = summary.get("abnormal_items") or []
+    for item in abnormal[:max_abnormal]:
+        name = item.get("song") or item.get("title") or "未知稿件"
+        bvid = item.get("bvid") or ""
+        reason = item.get("reason") or "状态异常"
+        tag = f"({bvid}) " if bvid else ""
+        lines.append(f"  - ⚠ {tag}《{name}》：{reason}")
+    if len(abnormal) > max_abnormal:
+        lines.append(f"  … 其余 {len(abnormal) - max_abnormal} 条异常稿件已省略")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI utility for read-only syncing and inspecting the Bilibili channel dedup cache."""
     import argparse
 
-    p = argparse.ArgumentParser(description="同步 B 站频道已投稿清单到本地防重缓存（只读，不投稿）")
+    p = argparse.ArgumentParser(description="同步 B 站频道已投稿清单与只读状态审计（绝不投稿或删改）")
     p.add_argument("--cookie", default=str(HERE / "cookies.json"))
     p.add_argument("--ledger", default=str(default_ledger_path()))
+    p.add_argument("--summary-out", default="", help="脱敏状态摘要快照输出路径（默认与台账同目录 bilibili_status_summary.json）")
     p.add_argument("--force", action="store_true", help="忽略缓存 TTL 强制重新拉取")
+    p.add_argument("--status-summary", action="store_true", help="输出按已发布/定时/审核中/异常分类的只读状态摘要并写入快照")
+    p.add_argument("--json", action="store_true", dest="as_json", help="以纯 JSON 格式输出（便于脚本解析）")
     p.add_argument("--check", default="", help="测试某首歌名是否命中重复")
     p.add_argument("--source", default="", help="配合 --check 测试某个原视频 URL 是否命中重复")
     args = p.parse_args(argv)
 
+    if args.status_summary:
+        summary = audit_channel_status(
+            args.cookie,
+            args.ledger,
+            args.summary_out or None,
+            force=args.force,
+        )
+        if args.as_json:
+            print(json.dumps(summary, ensure_ascii=False))
+        else:
+            if summary.get("warning"):
+                print(f"[警告] {summary['warning']}")
+            print(format_status_summary_text(summary))
+        return 0
+
     ledger, warn = sync_channel_ledger(args.cookie, args.ledger, force=args.force)
-    if warn:
+    if warn and not args.as_json:
         print(f"[警告] {warn}")
     print(json.dumps({
         "ledger": str(Path(args.ledger)),

@@ -22,8 +22,9 @@
   - **Bilibili `yt-dlp` 403/567 Guard**: Uniform `Referer: https://www.bilibili.com/`, desktop `User-Agent`, and temporary Netscape cookies across probing, downloading, and metadata/CC fetching.
   - **Pure-ASR Gibberish Circuit Breaker**: Writes `ok: false`, `aborted: true`, `abort_stage: "asr_gibberish_breaker"`, and `abort_reason` into `work/meta.json` before aborting early with an actionable hint, while preserving normal ZH+EN / JA+EN mixed singing.
   - **Safe LRU / TTL Cache Recycling**: `KTV_CACHE_TTL_DAYS` (default `14`) + `KTV_CACHE_MAX_GB` (default `20`) + standalone `python auto_ktv.py --prune-cache`, with hard protection for `*_KTV.mp4`, `*.ass`, `meta.json`, credentials, and `models/`.
+  - **Read-Only Bilibili Post-Upload Status Audit** (`python bili_dedup.py --status-summary --json`): Classifies synced Creator Center archives into `published / scheduled / reviewing / abnormal` (extracting `state_desc` / `reject_reason`) and writes a credential-free snapshot (`bilibili_status_summary.json`).
 - **Open-Source Infrastructure**:
-  - Added GitHub Actions CPU CI (`.github/workflows/ci.yml` on `ubuntu-latest`, Python 3.12) running all **`349 passed`** unit tests.
+  - Added GitHub Actions CPU CI (`.github/workflows/ci.yml` on `ubuntu-latest`, Python 3.12) running all **`350 passed`** unit tests.
   - Added MIT `LICENSE`, bilingual `README.md` with Mermaid architecture flowchart, and HuggingFace release card (`xin33468/song-mms-aligner`).
 
 ---
@@ -71,8 +72,9 @@ python -c "from huggingface_hub import hf_hub_download; [hf_hub_download('xin334
   - **B 站链接 `yt-dlp` HTTP 403/567 防护**：探测、下载与元数据/软字幕抓取全链路统一附带 `Referer: https://www.bilibili.com/`、桌面 UA 与临时 Netscape Cookie。
   - **纯 ASR 兜底乱码熔断落盘**：仅作用于 `asr` / `qwen3_asr`，触发时先将 `aborted: true`、`abort_stage`、`abort_reason` 写入 `work/meta.json` 再提前中止，且不误伤正常中英/日英混唱。
   - **缓存安全自动回收（LRU / TTL）**：支持 `KTV_CACHE_TTL_DAYS`（默认 14 天）、`KTV_CACHE_MAX_GB`（默认 20 GB）及独立命令 `python auto_ktv.py --prune-cache`，内置硬保护名单严禁删除成品与模型权重。
+  - **B 站投稿后状态只读回查**（`python bili_dedup.py --status-summary --json`）：复用创作中心台账与 TTL 缓存，按已发布 / 定时 / 审核中 / 异常（提取 `state_desc` / `reject_reason`）分类统计并落盘脱敏快照 `bilibili_status_summary.json`。
 - **开源工程化**：
-  - 新增 GitHub Actions CPU CI（`.github/workflows/ci.yml`，`ubuntu-latest` / Python 3.12），全量 **`349 passed`** 单元测试自动验收。
+  - 新增 GitHub Actions CPU CI（`.github/workflows/ci.yml`，`ubuntu-latest` / Python 3.12），全量 **`350 passed`** 单元测试自动验收。
   - 补齐 MIT `LICENSE`、中英双语 `README.md`（含原生 Mermaid 架构流程图）及 HuggingFace 模型卡（`xin33468/song-mms-aligner`）。
 
 ---

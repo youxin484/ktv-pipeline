@@ -444,5 +444,116 @@ def test_bili_dedup_cross_format_new_and_old_titles():
     }
     for old_item in old_items:
         dup = bili_dedup.find_duplicate(new_ledger, song="", title=old_item["title"], source_url="")
-        assert dup is not None and dup["bvid"] == old_item["bvid"], f"reverse match failed for {old_item['title']}"
+        assert dup is not None and dup["bvid"] == old_item["bvid"]
+
+
+def test_bili_status_summary_classification_snapshot_and_cli_json(tmp_path, monkeypatch, capsys):
+    now_ts = 1_750_000_000
+    cookie = tmp_path / "cookies.json"
+    cookie.write_text(
+        json.dumps({"cookie_info": {"cookies": [{"name": "SESSDATA", "value": "secret_sess_xyz"}]}}),
+        encoding="utf-8",
+    )
+    ledger_path = tmp_path / "bilibili_uploaded.json"
+    summary_path = tmp_path / "bilibili_status_summary.json"
+
+    sample_items = [
+        {
+            "bvid": "BV1pub000001",
+            "title": "【KTV字幕】晴天 - 周杰伦（逐字扫色）",
+            "song_key": "晴天周杰伦",
+            "state": 0,
+            "state_desc": "开放浏览",
+            "reject_reason": "",
+            "scheduled_at": 0,
+            "uploaded_at": now_ts - 3600,
+        },
+        {
+            "bvid": "BV1sch000002",
+            "title": "【KTV字幕】KICK BACK - 米津玄師（逐字扫色·假名注音）",
+            "song_key": "kickback米津玄師",
+            "state": -40,
+            "state_desc": "定时发布",
+            "reject_reason": "",
+            "scheduled_at": now_ts + 18000,
+            "uploaded_at": now_ts - 600,
+        },
+        {
+            "bvid": "BV1rev000003",
+            "title": "【KTV字幕】Thriller - Michael Jackson（逐字扫色）",
+            "song_key": "thrillermichaeljackson",
+            "state": -1,
+            "state_desc": "审核中",
+            "reject_reason": "",
+            "scheduled_at": 0,
+            "uploaded_at": now_ts - 300,
+        },
+        {
+            "bvid": "BV1abn000004",
+            "title": "【KTV字幕】蝴蝶 - 陶喆（逐字扫色）",
+            "song_key": "蝴蝶陶喆",
+            "state": -2,
+            "state_desc": "退回仅自见",
+            "reject_reason": "稿件中发现问题。",
+            "scheduled_at": 0,
+            "uploaded_at": now_ts - 1200,
+        },
+        {
+            "bvid": "BV1abn000005",
+            "title": "【KTV字幕】锁定曲（逐字扫色）",
+            "song_key": "锁定曲",
+            "state": -4,
+            "state_desc": "稿件锁定",
+            "reject_reason": "",
+            "scheduled_at": 0,
+            "uploaded_at": now_ts - 900,
+        },
+    ]
+
+    summary = bili_dedup.audit_channel_status(
+        cookie,
+        ledger_path,
+        summary_path,
+        now=now_ts,
+        fetcher=lambda _ck: {"mid": 123456, "sync_source": "channel_member", "items": sample_items},
+    )
+    assert summary["total"] == 5
+    assert summary["counts"] == {"published": 1, "scheduled": 1, "reviewing": 1, "abnormal": 2}
+    assert len(summary["abnormal_items"]) == 2
+    assert summary["abnormal_items"][0]["bvid"] == "BV1abn000004"
+    assert summary["abnormal_items"][0]["song"] == "蝴蝶 - 陶喆"
+    assert "退回仅自见" in summary["abnormal_items"][0]["reason"]
+    assert "稿件中发现问题" in summary["abnormal_items"][0]["reason"]
+    assert summary["abnormal_items"][1]["bvid"] == "BV1abn000005"
+    assert summary["abnormal_items"][1]["reason"] == "稿件锁定"
+
+    # Snapshot persisted & strictly free of credentials/cookies
+    assert summary_path.is_file()
+    raw_snap = summary_path.read_text(encoding="utf-8")
+    assert "secret_sess_xyz" not in raw_snap
+    assert "SESSDATA" not in raw_snap
+    assert "mid" not in json.loads(raw_snap)
+
+    # Human-readable formatter
+    text = bili_dedup.format_status_summary_text(summary)
+    assert "总计 5（已发布 1 / 定时 1 / 审核中 1 / 异常 2）" in text
+    assert "蝴蝶 - 陶喆" in text
+
+    # CLI --status-summary --json reuses warm TTL cache without refetching
+    monkeypatch.setattr(
+        bili_dedup,
+        "fetch_channel_archives",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should reuse warm cache")),
+    )
+    rc = bili_dedup.main([
+        "--cookie", str(cookie),
+        "--ledger", str(ledger_path),
+        "--summary-out", str(summary_path),
+        "--status-summary",
+        "--json",
+    ])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out.strip())
+    assert cli_out["total"] == 5
+    assert cli_out["counts"]["abnormal"] == 2
 

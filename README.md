@@ -55,7 +55,7 @@ flowchart LR
   5. **`qwen3_asr` → `asr`** (Tier 4/5): local `Qwen/Qwen3-ASR-1.7B` on Demucs vocal stems with graceful Whisper fallback and a pure-ASR gibberish circuit breaker (records explicit `abort_reason` in `work/meta.json` before aborting, while preserving normal multilingual mixed singing).
 - **Safe Automatic Cache Recycling (`--prune-cache`)**:
   - Configurable LRU/TTL cleanup via `KTV_CACHE_TTL_DAYS` (default `14` days) and `KTV_CACHE_MAX_GB` (default `20` GB), plus standalone `python auto_ktv.py --prune-cache`. Hard-protected against ever touching rendered outputs (`*_KTV.mp4`, `*.ass`, `meta.json`), credentials, or `models/`.
-- **Quality & CI**: **`349 passed`** automated unit tests (`pytest -q`) with GitHub Actions CPU CI on `ubuntu-latest` (Python 3.12), MIT License for code ([LICENSE](LICENSE)), `CC BY-NC-SA 4.0` for pretrained weights on HuggingFace.
+- **Quality & CI**: **`350 passed`** automated unit tests (`pytest -q`) with GitHub Actions CPU CI on `ubuntu-latest` (Python 3.12), MIT License for code ([LICENSE](LICENSE)), `CC BY-NC-SA 4.0` for pretrained weights on HuggingFace.
 
 ### Quick Start (English)
 
@@ -76,7 +76,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Dow
 .\.venv\Scripts\python.exe auto_ktv.py "米津玄師 - KICK BACK" --offline-text --no-tail-extend
 .\.venv\Scripts\python.exe auto_ktv.py --prune-cache
 
-# 3. Verify installation & run full unit test suite (349 tests)
+# 3. Verify installation & run full unit test suite (350 tests)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
@@ -203,7 +203,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 首次对齐会下载约 1.2 GiB 的 MMS_FA 权重。Windows 已验证 PyTorch / TorchAudio 2.8.0+cu128，由 `setup_windows.ps1` 安装。CUDA 显存不足时先回退 CPU，遇到不支持的语种或 MMS_FA 失败时使用 `stable-ts` 并打印原因。歌词和下载缓存须匹配标准化歌名，缺少歌名标识的旧缓存会重新获取。已有本地原片可直接传 `--video`。
 
-装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑全量测试（当前 **`349 passed`**，GitHub Actions CPU CI 自动验收）。
+装机脚本会安装 pytest。可用 `.\.venv\Scripts\python.exe -m pytest -q` 重跑全量测试（当前 **`350 passed`**，GitHub Actions CPU CI 自动验收）。
 
 | 环境变量 | 必需 | 说明 |
 |---|---|---|
