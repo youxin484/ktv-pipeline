@@ -681,6 +681,11 @@ def ytdlp_site_args(url: str, cookies, *, cookie_json_path: str | Path | None = 
         if tmp_cookie is not None:
             yield [*extra, "--cookies", str(tmp_cookie)]
         else:
+            for name in ("bilibili_cookies.txt", "www.bilibili.com_cookies.txt"):
+                path = PROJECT_ROOT / name
+                if path.is_file():
+                    yield [*extra, "--cookies", str(path)]
+                    return
             yield extra
 
 
@@ -850,8 +855,9 @@ _OFFLINE_STRONG_PENALTY_TERMS = (
     ("nightcore", r"\bnightcore\b|\bdaycore\b|\bnightstep\b"),
     ("sped up", r"\bsped[\s\-_]*up\b|\bspeed[\s\-_]*up\b|加速版|加速"),
     ("slowed", r"\bslowed\b|\bslow\s*down\b|降速版|降速|变速|變速"),
-    ("1 hour", r"\b(?:1|10|24)\s*hours?\b|\b(?:1|10)hr\b"),
-    ("loop", r"\bloop(?:ed)?\b"),
+    ("pitched", r"\bpitch(?:ed)?(?:\s*(?:up|down|shift(?:ed)?))?\b|升调|升調|降调|降調|变调|變調"),
+    ("1 hour", r"\b(?:1|10|24)\s*(?:hours?|hrs?)\b|(?:1|10|24)\s*(?:小时|小時)"),
+    ("loop", r"\bloop(?:ed|ing)?\b|单曲循环|單曲循環|循环版|循環版"),
     ("karaoke", r"\bkaraoke\b|カラオケ|卡拉\s*ok|\bktv\s*版"),
     ("instrumental", r"\binstrumental\b|\boff[\s\-_]*vocal\b|\bbacking\s+track\b|オフボーカル|ガイドメロディ|\binst\.?\b"),
     ("伴奏", r"伴奏|纯音乐|純音樂|消音|无人声|無人聲"),
@@ -877,13 +883,38 @@ _OFFLINE_OFFICIAL_TITLE_RE = re.compile(
 )
 
 
-def has_strong_mv_penalty(title: str, channel: str = "", song: str = "") -> bool:
+_OFFLINE_MODDED_AUDIO_LABELS = frozenset({
+    "reverb", "echo", "bass boosted", "nightcore", "sped up",
+    "slowed", "pitched", "1 hour", "loop", "8d",
+})
+
+
+def _extract_cand_title_channel(title, channel: str = "") -> tuple[str, str]:
+    if isinstance(title, dict):
+        return str(title.get("title") or ""), str(channel or title.get("channel") or "")
+    return str(title or ""), str(channel or "")
+
+
+def has_strong_mv_penalty(title, channel: str = "", song: str = "") -> bool:
     """Return True if a candidate title/channel hits a non-standard strong penalty (karaoke/cover/inst/etc.)."""
-    haystack = unicodedata.normalize("NFKC", f"{title or ''} {channel or ''}")
+    t_str, c_str = _extract_cand_title_channel(title, channel)
+    haystack = unicodedata.normalize("NFKC", f"{t_str} {c_str}")
     song_norm = unicodedata.normalize("NFKC", song or "")
     return any(
         re.search(pattern, haystack, flags=re.I) and not re.search(pattern, song_norm, flags=re.I)
         for _label, pattern in _OFFLINE_STRONG_PENALTY_TERMS
+    )
+
+
+def has_modded_audio_penalty(title, channel: str = "", song: str = "") -> bool:
+    """Return True if candidate hits audio-altering derivative keywords (slowed/reverb/nightcore/pitched/loop/etc.)."""
+    t_str, c_str = _extract_cand_title_channel(title, channel)
+    haystack = unicodedata.normalize("NFKC", f"{t_str} {c_str}")
+    song_norm = unicodedata.normalize("NFKC", song or "")
+    return any(
+        re.search(pattern, haystack, flags=re.I) and not re.search(pattern, song_norm, flags=re.I)
+        for label, pattern in _OFFLINE_STRONG_PENALTY_TERMS
+        if label in _OFFLINE_MODDED_AUDIO_LABELS
     )
 
 
@@ -1151,6 +1182,10 @@ def pick_offline_mv(song: str, cands):
         log("[离线选片] 全部 %d 条候选与《%s》相关性过低（例如：%s）" % (len(cands), song, top_titles), "警告")
         raise fail("未找到与《%s》高度匹配的原版 MV，请补充歌手名如 /ktv 歌手 - 歌名 或直接发视频链接" % song)
     pool = relevant_items or evaluated
+    if song and relevant_items and all(has_modded_audio_penalty(item[4], song=song) for item in relevant_items):
+        top_titles = " / ".join(str(item[4].get("title") or "")[:36] for item in relevant_items[:3])
+        log("[离线选片] 全部相关候选均命中混响/变速/循环等二创音源（例如：%s）" % top_titles, "警告")
+        raise fail("未找到《%s》的干净原版音源（搜索结果均为混响/变速/循环等二创版），请补充歌手名如 /ktv 歌手 - 歌名 或直接发原版视频链接" % song)
     _, best_score, _, best_idx, best, best_rel = max(pool)
     log(
         "[离线选片] 选中第 %d/%d 条（评分 %.1f，相关度 %.2f）：%s（%s｜%s）"
@@ -1215,8 +1250,8 @@ def detect_asr_gibberish(lines, duration: float, language: str = "") -> str | No
         cjk_runs = re.findall(r"[\u3400-\u9fff\u3040-\u30ff]+", ln)
         short_cjk_runs = sum(1 for run in cjk_runs if len(run) <= 2)
         is_fragment_mash = (
-            len(cjk_chars) <= 3
-            or (short_cjk_runs >= 2 and len(en_words) <= 2)
+            (len(cjk_chars) <= 2 and len(en_words) <= 2)
+            or (short_cjk_runs >= 2 and len(en_words) == 1)
         )
         if is_fragment_mash:
             mash_lines += 1
@@ -4085,7 +4120,7 @@ def extract_lyrics_from_description(
 def _fetch_video_metadata_json(source_url: str, proxy, cookies) -> dict | None:
     if not source_url or not re.match(r"^https?://", str(source_url).strip(), flags=re.I):
         return None
-    cmd = ytdlp_base() + [
+    base_cmd = ytdlp_base() + [
         "--skip-download",
         "--dump-single-json",
         "--no-playlist",
@@ -4093,12 +4128,12 @@ def _fetch_video_metadata_json(source_url: str, proxy, cookies) -> dict | None:
         "--socket-timeout", "12",
     ]
     if proxy:
-        cmd += ["--proxy", proxy]
-    if cookies:
-        cmd += ["--cookies-from-browser", cookies]
-    cmd.append(source_url)
+        base_cmd += ["--proxy", proxy]
+    base_cmd += ytdlp_runtime_args()
     try:
-        res = run_cmd(cmd, echo=False, check=False, timeout=25)
+        with ytdlp_site_args(source_url, cookies) as site_args:
+            cmd = base_cmd + site_args + [source_url]
+            res = run_cmd(cmd, echo=False, check=False, timeout=25)
     except Exception:
         return None
     if res.rc != 0 or not res.stdout.strip():
@@ -6047,9 +6082,35 @@ def _pipeline(args, *, budget=None) -> dict:
         gibberish_reason = detect_asr_gibberish([f["text"] for f in fixed], duration, lang_code)
         if gibberish_reason:
             log("[歌词熔断] %s" % gibberish_reason, "警告")
+            abort_warning = f"【听写熔断】{gibberish_reason}"
+            abort_meta = {
+                "ok": False,
+                "aborted": True,
+                "abort_stage": "asr_gibberish_breaker",
+                "abort_reason": gibberish_reason,
+                "song": song,
+                "source": source_url,
+                "video": str(video),
+                "language": lang_code,
+                "lyrics_source": lyrics_source_used,
+                "lines": len(fixed),
+                "warnings": [*warnings, abort_warning],
+                "api_calls": budget.calls,
+                "prompt_tokens": budget.prompt_tokens,
+                "completion_tokens": budget.completion_tokens,
+                "prompt_cache_hit_tokens": budget.cache_hit_tokens,
+                "bilibili": meta,
+            }
+            try:
+                (work / "meta.json").write_text(
+                    json.dumps(abort_meta, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             raise fail(
                 "未命中歌词库且 AI 听写结果疑似乱码（%s），已中止渲染以避免生成错误字幕。"
-                "请补充完整歌手和歌名重试（如 /ktv 歌手 - 歌名）" % gibberish_reason
+                "请补充歌词文件（--lyrics）、更换音源或补充完整歌手和歌名重试（如 /ktv 歌手 - 歌名）" % gibberish_reason
             )
 
     entries = None

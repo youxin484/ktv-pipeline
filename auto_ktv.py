@@ -234,41 +234,281 @@ def compose_meta(song: str, source_title: str, budget, cache_dir):
     return {"title": title, "tags": tags, "desc": desc}
 
 
-DOWNLOAD_LIMIT = 20 * 1024**3
+DEFAULT_CACHE_TTL_DAYS = 14.0
+DEFAULT_CACHE_MAX_GB = 20.0
+DOWNLOAD_LIMIT = int(DEFAULT_CACHE_MAX_GB * (1024**3))
+
+_PROTECTED_CACHE_FILENAMES = frozenset({
+    "meta.json",
+    "bilibili_uploaded.json",
+    "cookies.json",
+    ".env",
+    "yt_token.json",
+    "yt_client_secret.json",
+    "youtube_cookies.txt",
+    "www.youtube.com_cookies.txt",
+    "bilibili_cookies.txt",
+    "www.bilibili.com_cookies.txt",
+})
+_PROTECTED_CACHE_SUFFIXES = frozenset({
+    ".ass",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".safetensors",
+    ".bin",
+})
+_TEMP_FILE_PATTERNS = (
+    re.compile(r"^ktv-(?:id|bili-ck|shazam)-", re.I),
+    re.compile(r"\.(?:tmp|part)$", re.I),
+)
+_HEX_CACHE_JSON_RE = re.compile(r"^[0-9a-f]{16,40}\.json$", re.I)
 
 
-def trim_downloads(root: Path, limit=DOWNLOAD_LIMIT, active=None):
-    """仅管理 v2/下载键 下的视频与对应 sidecar，不遍历配置或登录目录。"""
+def cache_ttl_days_from_env(default: float = DEFAULT_CACHE_TTL_DAYS) -> float:
+    raw = str(os.environ.get("KTV_CACHE_TTL_DAYS", "") or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        val = float(raw)
+        if not kp.math.isfinite(val) or val < 0:
+            return float(default)
+        return val
+    except ValueError:
+        return float(default)
+
+
+def cache_max_bytes_from_env(default_gb: float = DEFAULT_CACHE_MAX_GB) -> int:
+    raw = str(os.environ.get("KTV_CACHE_MAX_GB", "") or "").strip()
+    if not raw:
+        return int(float(default_gb) * (1024**3))
+    try:
+        val = float(raw)
+        if not kp.math.isfinite(val) or val < 0:
+            return int(float(default_gb) * (1024**3))
+        return int(val * (1024**3))
+    except ValueError:
+        return int(float(default_gb) * (1024**3))
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_protected_cache_path(path: Path, *, protected_roots: tuple[Path, ...] = ()) -> bool:
+    """Hard safety guard: never delete rendered KTV outputs, ASS/meta files, credentials, or model weights."""
+    if path.is_symlink():
+        return True
+    name_low = path.name.lower()
+    if name_low in _PROTECTED_CACHE_FILENAMES:
+        return True
+    if name_low.endswith("_ktv.mp4") or name_low.endswith("_cover.jpg"):
+        return True
+    if path.suffix.lower() in _PROTECTED_CACHE_SUFFIXES:
+        return True
+    for root in protected_roots:
+        if root and _path_is_within(path, root):
+            return True
+    return False
+
+
+def trim_downloads(
+    root: Path,
+    limit=DOWNLOAD_LIMIT,
+    active=None,
+    *,
+    ttl_days: float | None = None,
+    now: float | None = None,
+    protected_roots: tuple[Path, ...] = (),
+) -> dict:
+    """仅管理 v2/下载键 下的视频与对应 sidecar，按 TTL 与 LRU 淘汰，绝不触碰成品、配置或模型目录。"""
+    stats = {
+        "removed_files": 0,
+        "expired_files": 0,
+        "lru_evicted_files": 0,
+        "reclaimed_bytes": 0,
+        "remaining_bytes": 0,
+    }
+    if any(r and _path_is_within(root, r) for r in protected_roots):
+        return stats
     base = (root / OFFLINE_PICK_CACHE_VERSION).resolve()
     if not base.is_dir() or base.parent != root.resolve():
-        return
+        return stats
+    active_resolved = active.resolve() if active is not None else None
+    now_ts = time.time() if now is None else float(now)
+    ttl_sec = (float(ttl_days) * 86400.0) if (ttl_days is not None and float(ttl_days) > 0) else None
+
     entries = []
     for folder in base.iterdir():
         if not re.fullmatch(r"[0-9a-f]{20}-\d+", folder.name) or not folder.is_dir() or folder.resolve() != folder:
             continue
         for video in folder.iterdir():
-            # 超时中断的 yt-dlp 分片也占空间，按相同的 LRU 规则处理。
+            # 超时中断的 yt-dlp 分片也占空间，按相同的 TTL / LRU 规则处理。
             suffix = video.suffix.lower()
             partial = suffix == ".part" and video.with_suffix("").suffix.lower() in kp.MEDIA_SUFFIX
-            if (suffix not in kp.MEDIA_SUFFIX and not partial) or video.is_symlink() or not video.is_file():
+            if (suffix not in kp.MEDIA_SUFFIX and not partial) or not video.is_file():
+                continue
+            if _is_protected_cache_path(video, protected_roots=protected_roots):
                 continue
             info = video.stat()
             entries.append((info.st_mtime_ns, info.st_size, video))
-    total = sum(size for _, size, _ in entries)
-    for _, size, video in sorted(entries):
-        if total <= limit:
-            break
-        if active is not None and video == active.resolve():
-            continue
+
+    kept = []
+    # Phase A: TTL 过期清理
+    for mtime_ns, size, video in sorted(entries):
+        is_active = active_resolved is not None and video.resolve() == active_resolved
+        if ttl_sec is not None and not is_active and (now_ts - (mtime_ns / 1e9)) > ttl_sec:
+            try:
+                with kp.cache_lock(video.parent):
+                    video.unlink()
+                    Path(str(video) + ".source.json").unlink(missing_ok=True)
+                    stats["removed_files"] += 1
+                    stats["expired_files"] += 1
+                    stats["reclaimed_bytes"] += size
+                continue
+            except (OSError, kp.KtvError) as exc:
+                kp.log("过期缓存暂不能淘汰：%s" % exc, "警告")
+        kept.append((mtime_ns, size, video))
+
+    # Phase B: LRU 容量上限清理
+    total = sum(size for _, size, _ in kept)
+    cap = None if (limit is None or int(limit) <= 0) else int(limit)
+    if cap is not None:
+        for _, size, video in kept:
+            if total <= cap:
+                break
+            if active_resolved is not None and video.resolve() == active_resolved:
+                continue
+            try:
+                with kp.cache_lock(video.parent):
+                    video.unlink()
+                    total -= size
+                    Path(str(video) + ".source.json").unlink(missing_ok=True)
+                    stats["removed_files"] += 1
+                    stats["lru_evicted_files"] += 1
+                    stats["reclaimed_bytes"] += size
+            except (OSError, kp.KtvError) as exc:
+                kp.log("缓存暂不能淘汰：%s" % exc, "警告")
+        if total > cap:
+            kp.log("使用中的下载缓存暂时超出容量限制，下次释放后重试", "警告")
+
+    stats["remaining_bytes"] = max(0, total)
+    return stats
+
+
+def prune_temp_cache(
+    cache_dir: Path,
+    *,
+    ttl_days: float = DEFAULT_CACHE_TTL_DAYS,
+    now: float | None = None,
+    protected_roots: tuple[Path, ...] = (),
+) -> dict:
+    """安全清理缓存目录内的过期临时文件（tmp/temp 子目录、*.tmp/*.part、过期文本哈希缓存），绝不触碰模型/台账/成品。"""
+    stats = {"temp_removed_files": 0, "reclaimed_bytes": 0}
+    if not cache_dir or not cache_dir.is_dir():
+        return stats
+    if any(r and _path_is_within(cache_dir, r) for r in protected_roots):
+        return stats
+    if ttl_days is None or float(ttl_days) <= 0:
+        return stats
+
+    now_ts = time.time() if now is None else float(now)
+    ttl_sec = float(ttl_days) * 86400.0
+
+    def _try_unlink(path: Path) -> None:
+        if not path.is_file() or _is_protected_cache_path(path, protected_roots=protected_roots):
+            return
         try:
-            with kp.cache_lock(video.parent):
-                video.unlink()
-                total -= size
-                Path(str(video) + ".source.json").unlink(missing_ok=True)
-        except (OSError, kp.KtvError) as exc:
-            kp.log("缓存暂不能淘汰：%s" % exc, "警告")
-    if total > limit:
-        kp.log("使用中的下载缓存暂时超出容量限制，下次释放后重试", "警告")
+            info = path.stat()
+            if (now_ts - info.st_mtime) <= ttl_sec:
+                return
+            size = info.st_size
+            path.unlink()
+            stats["temp_removed_files"] += 1
+            stats["reclaimed_bytes"] += size
+        except OSError:
+            pass
+
+    # 1) cache_dir/tmp 与 cache_dir/temp 下的过期文件
+    for sub_name in ("tmp", "temp"):
+        sub = cache_dir / sub_name
+        if not sub.is_dir() or sub.is_symlink():
+            continue
+        for item in list(sub.rglob("*")):
+            if item.is_file():
+                _try_unlink(item)
+        # 清理空子目录（保留顶层 tmp/temp 目录自身无妨或一并清理空目录）
+        for item in sorted((p for p in sub.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
+            try:
+                if not any(item.iterdir()):
+                    item.rmdir()
+            except OSError:
+                pass
+
+    # 2) cache_dir 根目录下的明确临时文件与过期哈希 JSON 缓存
+    for item in list(cache_dir.iterdir()):
+        if not item.is_file() or item.is_symlink():
+            continue
+        name = item.name
+        if any(pat.search(name) for pat in _TEMP_FILE_PATTERNS) or _HEX_CACHE_JSON_RE.fullmatch(name):
+            _try_unlink(item)
+
+    return stats
+
+
+def prune_cache(
+    downloads_root: Path,
+    cache_dir: Path | None = None,
+    *,
+    ttl_days: float | None = None,
+    max_bytes: int | None = None,
+    active: Path | None = None,
+    outdir: Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """统一执行下载缓存（TTL + LRU）与中间临时目录的安全回收，严禁触碰任何成品或模型权重。"""
+    eff_ttl = cache_ttl_days_from_env() if ttl_days is None else float(ttl_days)
+    eff_max = cache_max_bytes_from_env() if max_bytes is None else int(max_bytes)
+    protected = [HERE / "models", HERE / "output"]
+    if outdir is not None:
+        protected.append(Path(outdir))
+    protected_roots = tuple(protected)
+
+    dl_stats = trim_downloads(
+        Path(downloads_root),
+        limit=eff_max,
+        active=active,
+        ttl_days=eff_ttl,
+        now=now,
+        protected_roots=protected_roots,
+    ) or {
+        "removed_files": 0,
+        "expired_files": 0,
+        "lru_evicted_files": 0,
+        "reclaimed_bytes": 0,
+        "remaining_bytes": 0,
+    }
+    tmp_stats = prune_temp_cache(
+        Path(cache_dir),
+        ttl_days=eff_ttl,
+        now=now,
+        protected_roots=protected_roots,
+    ) if cache_dir is not None else {"temp_removed_files": 0, "reclaimed_bytes": 0}
+
+    return {
+        "removed_files": int(dl_stats["removed_files"]) + int(tmp_stats["temp_removed_files"]),
+        "expired_files": int(dl_stats["expired_files"]),
+        "lru_evicted_files": int(dl_stats["lru_evicted_files"]),
+        "temp_removed_files": int(tmp_stats["temp_removed_files"]),
+        "reclaimed_bytes": int(dl_stats["reclaimed_bytes"]) + int(tmp_stats["reclaimed_bytes"]),
+        "remaining_bytes": int(dl_stats["remaining_bytes"]),
+        "ttl_days": eff_ttl,
+        "max_bytes": eff_max,
+    }
 
 
 def run_song(song: str, args) -> dict:
@@ -276,13 +516,17 @@ def run_song(song: str, args) -> dict:
         return _run_song(song, args)
     root = Path(args.cache_downloads)
     root.mkdir(parents=True, exist_ok=True)
-    # 从查缓存到渲染完毕持有下载目录锁；即使失败，也清理本次下载的超额视频。
+    # 从查缓存到渲染完毕持有下载目录锁；即使失败，也清理本次下载的超额/过期缓存。
     with kp.cache_lock(root):
         try:
             return _run_song(song, args)
         finally:
             try:
-                trim_downloads(root)
+                prune_cache(
+                    root,
+                    cache_dir=Path(args.cache_dir) if getattr(args, "cache_dir", "") else None,
+                    outdir=Path(args.outdir) if getattr(args, "outdir", "") else None,
+                )
             except OSError as exc:
                 kp.log("整理下载缓存失败：%s" % exc, "警告")
 
@@ -306,7 +550,13 @@ def _run_song(song: str, args) -> dict:
             song = sanitize_title(video.stem, 60)
         args.song = song
     if not args.video:
-        trim_downloads(Path(args.cache_downloads), active=video)
+        trim_downloads(
+            Path(args.cache_downloads),
+            limit=cache_max_bytes_from_env(),
+            active=video,
+            ttl_days=cache_ttl_days_from_env(),
+            protected_roots=(HERE / "models", HERE / "output", Path(args.outdir)),
+        )
 
     # 每首歌独立子目录：work/source/lyrics 缓存互不干扰（同 outdir 连跑多首不会串歌）
     outdir = Path(args.outdir).expanduser() / safe_dir_name(song, 40)
@@ -593,6 +843,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--outdir", default=str(HERE / "output"))
     p.add_argument("--cache-dir", default=str(HERE / ".ktv_cache"))
     p.add_argument("--cache-downloads", default=str(DEFAULT_CACHE))
+    p.add_argument("--prune-cache", action="store_true",
+                   help="清理过期或超限的下载缓存与中间临时文件（由 KTV_CACHE_TTL_DAYS / KTV_CACHE_MAX_GB 控制，严禁删成品与模型权重）")
     p.add_argument("--proxy", default="")
     p.add_argument("--cookies-from-browser", default="")
     p.add_argument("--max-height", type=kp.nonnegative_int, default=1080,
@@ -670,11 +922,31 @@ def main(argv=None) -> int:
                 songs.append(line)
     elif args.song:
         songs.append(args.song)
-    elif not args.video:
-        print("用法：python auto_ktv.py \"歌名\" [--upload]  或  --batch songs.txt  或  --video x.mp4")
-        return 2
-    else:
+    elif args.video:
         songs.append(args.title_hint or Path(args.video).stem)
+    elif args.prune_cache:
+        stats = prune_cache(
+            Path(args.cache_downloads),
+            cache_dir=Path(args.cache_dir),
+            outdir=Path(args.outdir),
+        )
+        print(
+            "【缓存清理】删除 %d 个文件（过期 %d / 超限 %d / 临时 %d），释放 %.2f MB，剩余下载缓存 %.2f MB（TTL=%g天，上限=%.2fGB）"
+            % (
+                stats["removed_files"],
+                stats["expired_files"],
+                stats["lru_evicted_files"],
+                stats["temp_removed_files"],
+                stats["reclaimed_bytes"] / 1048576.0,
+                stats["remaining_bytes"] / 1048576.0,
+                stats["ttl_days"],
+                stats["max_bytes"] / float(1024**3),
+            )
+        )
+        return 0
+    else:
+        print("用法：python auto_ktv.py \"歌名\" [--upload]  或  --batch songs.txt  或  --video x.mp4  或  --prune-cache")
+        return 2
 
     if args.batch:
         if args.title_hint or args.source:
@@ -725,6 +997,16 @@ def main(argv=None) -> int:
         finally:
             kp.release_cuda_memory()
 
+    if args.prune_cache:
+        stats = prune_cache(
+            Path(args.cache_downloads),
+            cache_dir=Path(args.cache_dir),
+            outdir=Path(args.outdir),
+        )
+        kp.log(
+            "[缓存清理] 删除 %d 个文件，释放 %.2f MB，剩余下载缓存 %.2f MB"
+            % (stats["removed_files"], stats["reclaimed_bytes"] / 1048576.0, stats["remaining_bytes"] / 1048576.0)
+        )
     if failures:
         kp.log("[汇总] %d 首成功，%d 首失败（详见 %s）" % (len(results), len(failures), log_path), "警告")
         return 1
