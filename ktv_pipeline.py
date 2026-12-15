@@ -2481,6 +2481,191 @@ def extend_tail_by_vocals(entries, wav_path, *, hop=0.02):
     }
 
 
+def _frame_harmonic_f0(frame, rate: int, *, fmin: float = 80.0, fmax: float = 880.0) -> tuple[float, float]:
+    """Compute normalized autocorrelation harmonicity [0, 1] and F0 (Hz) for a mono vocal frame."""
+    import numpy as np
+
+    n = len(frame)
+    if n < 32 or rate <= 0:
+        return 0.0, 0.0
+    x = np.asarray(frame, dtype=np.float64)
+    x = x - np.mean(x)
+    energy = float(np.dot(x, x))
+    if energy <= 1e-10:
+        return 0.0, 0.0
+
+    lag_min = max(2, int(rate / fmax))
+    lag_max = min(n // 2, int(rate / fmin))
+    if lag_max <= lag_min:
+        return 0.0, 0.0
+
+    nfft = 1 << (2 * n - 1).bit_length()
+    spec = np.fft.rfft(x, n=nfft)
+    acf = np.fft.irfft(spec * np.conj(spec), n=nfft)[: lag_max + 1]
+
+    cum = np.empty(n + 1, dtype=np.float64)
+    cum[0] = 0.0
+    np.cumsum(x * x, out=cum[1:])
+
+    lags = np.arange(lag_min, lag_max + 1)
+    denom = np.sqrt(np.maximum(cum[n - lags] * (cum[n] - cum[lags]), 1e-18))
+    r = acf[lags] / denom
+
+    best_idx = int(np.argmax(r))
+    best_r = float(r[best_idx])
+    if best_r <= 0.0:
+        return 0.0, 0.0
+    chosen = best_idx
+    if len(r) >= 3:
+        peaks = np.where((r[1:-1] >= r[:-2]) & (r[1:-1] >= r[2:]) & (r[1:-1] >= 0.90 * best_r))[0] + 1
+        if len(peaks):
+            chosen = int(peaks[0])
+            best_r = float(r[chosen])
+    tau = int(lags[chosen])
+    return max(0.0, min(1.0, best_r)), float(rate) / float(tau)
+
+
+def extend_sustained_vocal_tails(
+    entries,
+    wav_path,
+    *,
+    hop: float = 0.02,
+    win: float = 0.04,
+    min_gap: float = 0.45,
+    margin: float = 0.08,
+    max_extend: float = 2.5,
+    min_extend: float = 0.06,
+    rms_ratio_floor: float = 0.25,
+    line_peak_ratio: float = 0.15,
+    min_harmonicity: float = 0.60,
+    max_pitch_ratio: float = 1.35,
+    max_dip_frames: int = 1,
+) -> dict:
+    """Conservatively extend early-cut sustained vocal tails using RMS + F0/harmonic continuity.
+
+    Designed for post-alignment DSP on Demucs 16kHz mono vocals:
+      - Only considers lines with >= min_gap (0.45s) before the next line.
+      - Never crosses next_start - margin (0.08s), audio duration, or old_end + max_extend (2.5s).
+      - Requires both vocal energy above noise/relative floor AND periodic harmonic F0 continuity,
+        so breath noise, unvoiced hiss, and diffuse reverb tails are never extended.
+    """
+    import numpy as np
+
+    stats = {
+        "enabled": True,
+        "extended_lines": 0,
+        "avg_extend_sec": 0.0,
+        "max_extend_sec": 0.0,
+        "total_extend_sec": 0.0,
+    }
+    if not entries or not wav_path:
+        return stats
+    samples, rate = read_wav_mono(wav_path)
+    if len(samples) == 0 or rate <= 0:
+        return stats
+
+    audio_dur = len(samples) / float(rate)
+    hop_samples = max(1, round(rate * hop))
+    win_samples = max(hop_samples, round(rate * win))
+    hop_sec = hop_samples / float(rate)
+    n_frames = 1 + max(0, (len(samples) - win_samples) // hop_samples)
+    if n_frames <= 0:
+        return stats
+
+    # Fast vectorized frame RMS across entire vocal stem for global noise floor & local p75/p90
+    strides = (samples.strides[0] * hop_samples, samples.strides[0])
+    framed = np.lib.stride_tricks.as_strided(
+        samples, shape=(n_frames, win_samples), strides=strides
+    )
+    frame_rms = np.sqrt(np.mean(np.square(framed, dtype=np.float32), axis=1))
+    noise_floor = max(0.003, min(0.015, float(np.percentile(frame_rms, 10)) * 2.5))
+
+    ordered = sorted(entries, key=lambda e: float(e["start"]))
+    deltas: list[float] = []
+
+    for i, entry in enumerate(ordered):
+        if entry.get("_sweep_smoothed"):
+            continue
+        chars = entry.get("chars") or []
+        spans = list(voiced_spans(entry["text"], chars))
+        if not spans:
+            continue
+        last_idx, (last_start, old_end) = spans[-1]
+        old_end = float(old_end)
+        last_start = float(last_start)
+        next_start = float(ordered[i + 1]["start"]) if i + 1 < len(ordered) else float("inf")
+        if next_start - old_end < min_gap:
+            continue
+        limit = min(old_end + max_extend, next_start - margin, audio_dur)
+        if limit <= old_end + min_extend:
+            continue
+
+        # Reference energy at the end of the final voiced glyph and across the line
+        anc_lo = max(0, int(max(last_start, old_end - 0.16) / hop_sec))
+        anc_hi = min(n_frames, max(anc_lo + 1, int(math.ceil(old_end / hop_sec))))
+        anchor_rms = float(np.percentile(frame_rms[anc_lo:anc_hi], 75))
+        if anchor_rms <= noise_floor:
+            continue
+
+        line_lo = max(0, int(max(0.0, float(entry["start"])) / hop_sec))
+        line_hi = min(n_frames, max(line_lo + 1, anc_hi))
+        line_p90 = float(np.percentile(frame_rms[line_lo:line_hi], 90))
+        rms_thresh = max(noise_floor, anchor_rms * rms_ratio_floor, line_p90 * line_peak_ratio)
+
+        # Verify harmonic voiced tone exists right at the cut boundary (rejects crisp consonant/silence stops)
+        seed_lo = max(0, int(max(last_start, old_end - 0.06) / hop_sec))
+        seed_hi = min(n_frames, max(seed_lo + 1, int(math.ceil(min(limit, old_end + 0.04) / hop_sec))))
+        seed_f0s: list[float] = []
+        for k in range(seed_lo, seed_hi):
+            if float(frame_rms[k]) < rms_thresh:
+                continue
+            harm, f0 = _frame_harmonic_f0(framed[k], rate)
+            if harm >= min_harmonicity and f0 > 0.0:
+                seed_f0s.append(f0)
+        if not seed_f0s:
+            continue
+        ref_f0 = float(statistics.median(seed_f0s))
+
+        # Track forward frame-by-frame until energy or harmonic/pitch continuity breaks
+        scan_lo = max(0, int(old_end / hop_sec))
+        scan_hi = min(n_frames, int(limit / hop_sec))
+        last_good_end = old_end
+        bad_streak = 0
+        for k in range(scan_lo, scan_hi):
+            t_end = min(limit, (k + 1) * hop_sec)
+            if t_end <= old_end:
+                continue
+            ok = False
+            if float(frame_rms[k]) >= rms_thresh:
+                harm, f0 = _frame_harmonic_f0(framed[k], rate)
+                if harm >= min_harmonicity and f0 > 0.0:
+                    pitch_ratio = max(f0, ref_f0) / min(f0, ref_f0)
+                    if pitch_ratio <= max_pitch_ratio:
+                        ok = True
+                        ref_f0 = 0.75 * ref_f0 + 0.25 * f0
+            if ok:
+                last_good_end = t_end
+                bad_streak = 0
+            else:
+                bad_streak += 1
+                if bad_streak > max_dip_frames:
+                    break
+
+        delta = last_good_end - old_end
+        if delta >= min_extend:
+            chars[last_idx] = (last_start, last_good_end)
+            entry["end"] = max(float(entry["end"]), last_good_end)
+            entry["_tail_extended_sec"] = round(delta, 3)
+            deltas.append(delta)
+
+    if deltas:
+        stats["extended_lines"] = len(deltas)
+        stats["avg_extend_sec"] = round(sum(deltas) / len(deltas), 3)
+        stats["max_extend_sec"] = round(max(deltas), 3)
+        stats["total_extend_sec"] = round(sum(deltas), 3)
+    return stats
+
+
 # 只过滤 ()、（）、[]、【】 整行包裹的和声/伴唱；
 # 日式引号 「」『』 常是主唱的正常独白台词，绝不能删
 _BACKING_LINE = re.compile(r"\(.*\)|（.*）|\[.*\]|【.*】")
@@ -3514,21 +3699,21 @@ def _infer_qwen3_language_hint(rough: list[dict], fallback_lang: str = "") -> st
     return language_code(fallback_lang) if fallback_lang else ""
 
 
-def filter_bilingual_translation_lines(
+def extract_bilingual_translations(
     lines: list[str],
     *,
     starts: list | None = None,
     language: str = "",
     same_ts_eps: float = 0.15,
-) -> tuple[list[str], list | None, int]:
-    """Strip bilingual translation lines from LRC / video CC / video description while preserving J-Pop English hooks.
+) -> tuple[list[str], list | None, list[str], int]:
+    """Separate primary-language lyric lines from bilingual translation lines (LRC / CC / description).
 
-    Handles:
-      1) Same-timestamp bilingual pairs (|t_i - t_j| <= 0.15s with different languages): keep primary singing language.
-      2) Alternating bilingual lyrics (e.g., JA/EN or JA/ZH alternating lines) and appended full-song translation blocks.
+    Returns (primary_lines, primary_starts, paired_translations, dropped_or_extracted_count).
+    Preserves J-Pop English hooks; pairs same-timestamp, alternating, or equal-length block translations.
     """
     if not lines or len(lines) < 2:
-        return list(lines or []), starts, 0
+        out_lines = list(lines or [])
+        return out_lines, starts, [""] * len(out_lines), 0
 
     has_starts = isinstance(starts, list) and len(starts) == len(lines)
     items = [
@@ -3536,6 +3721,7 @@ def filter_bilingual_translation_lines(
             "text": str(lines[i]),
             "start": starts[i] if has_starts else None,
             "lang": _classify_lyric_line_lang(lines[i]),
+            "trans": "",
         }
         for i in range(len(lines))
     ]
@@ -3547,7 +3733,8 @@ def filter_bilingual_translation_lines(
             counts[it["lang"]] += 1
     total_lang = sum(counts.values())
     if total_lang == 0:
-        return list(lines), starts, 0
+        out_lines = list(lines)
+        return out_lines, starts, [""] * len(out_lines), 0
 
     hint = language_code(language) if language else ""
     if hint in counts and counts[hint] >= max(2, int(total_lang * 0.20)):
@@ -3568,7 +3755,7 @@ def filter_bilingual_translation_lines(
 
     removed_total = 0
 
-    # Pass 1: Same-timestamp bilingual deduplication (LRC / CC with synced timestamps)
+    # Pass 1: Same-timestamp bilingual pairing/deduplication (LRC / CC with synced timestamps)
     if has_starts:
         kept_p1 = []
         i = 0
@@ -3591,7 +3778,12 @@ def filter_bilingual_translation_lines(
                 langs_in_group = {g["lang"] for g in group if g["lang"] in {"ja", "zh", "en"}}
                 if len(langs_in_group) >= 2:
                     pri_rows = [g for g in group if _matches_primary(g["lang"])]
+                    sec_rows = [g for g in group if not _matches_primary(g["lang"])]
                     chosen = pri_rows if pri_rows else [group[0]]
+                    if pri_rows and sec_rows:
+                        sec_text = " / ".join(g["text"].strip() for g in sec_rows if g["text"].strip())
+                        if sec_text and not chosen[0]["trans"]:
+                            chosen[0]["trans"] = sec_text
                     removed_total += len(group) - len(chosen)
                     kept_p1.extend(chosen)
                 else:
@@ -3606,6 +3798,8 @@ def filter_bilingual_translation_lines(
         n = len(items)
         sec_candidates = [lg for lg in ("en", "zh", "ja") if lg != primary]
         drop_indices: set[int] = set()
+        alt_sec_indices: set[int] = set()
+        block_runs: list[list[int]] = []
         for sec in sec_candidates:
             sec_idx = [idx for idx, it in enumerate(items) if it["lang"] == sec]
             # For JA primary, kanji-only lines only count as ZH translation if there are substantial pure-ZH lines
@@ -3620,6 +3814,7 @@ def filter_bilingual_translation_lines(
                     alt_pairs += 1
             if alt_pairs >= 4 and (alt_pairs / max(1, n - 1)) >= 0.35:
                 drop_indices.update(sec_idx)
+                alt_sec_indices.update(sec_idx)
                 continue
 
             # 2b) Separate full-song / long-verse translation block (>= 6 contiguous secondary lines alongside >= 6 primary lines)
@@ -3663,13 +3858,49 @@ def filter_bilingual_translation_lines(
                     ) / len(run)
                     if mean_units >= 3.0:
                         drop_indices.update(run)
+                        block_runs.append(run)
 
         if drop_indices and (len(items) - len(drop_indices)) >= 4:
+            # Pair alternating secondary lines with their adjacent kept primary line
+            for idx in sorted(alt_sec_indices):
+                sec_txt = items[idx]["text"].strip()
+                if not sec_txt:
+                    continue
+                target = None
+                if idx - 1 >= 0 and (idx - 1) not in drop_indices and not items[idx - 1]["trans"]:
+                    target = idx - 1
+                elif idx + 1 < n and (idx + 1) not in drop_indices and not items[idx + 1]["trans"]:
+                    target = idx + 1
+                if target is not None:
+                    items[target]["trans"] = sec_txt
+
+            kept_p2 = [it for idx, it in enumerate(items) if idx not in drop_indices]
+            # Pair full-song appended translation block when line count matches primary 1-to-1
+            if len(block_runs) == 1 and len(block_runs[0]) == len(kept_p2):
+                for dst, src_idx in zip(kept_p2, block_runs[0]):
+                    if not dst["trans"]:
+                        dst["trans"] = items[src_idx]["text"].strip()
+
             removed_total += len(drop_indices)
-            items = [it for idx, it in enumerate(items) if idx not in drop_indices]
+            items = kept_p2
 
     out_lines = [it["text"] for it in items]
     out_starts = [it["start"] for it in items] if has_starts else starts
+    out_trans = [it["trans"] for it in items]
+    return out_lines, out_starts, out_trans, removed_total
+
+
+def filter_bilingual_translation_lines(
+    lines: list[str],
+    *,
+    starts: list | None = None,
+    language: str = "",
+    same_ts_eps: float = 0.15,
+) -> tuple[list[str], list | None, int]:
+    """Strip bilingual translation lines from LRC / video CC / video description while preserving J-Pop English hooks."""
+    out_lines, out_starts, _out_trans, removed_total = extract_bilingual_translations(
+        lines, starts=starts, language=language, same_ts_eps=same_ts_eps
+    )
     return out_lines, out_starts, removed_total
 
 
@@ -3754,6 +3985,12 @@ def _netease_search(query: str, *, limit: int = 6, timeout: int = 8) -> list[dic
     return []
 
 
+_TLYRIC_CREDIT_RE = re.compile(
+    r"^\s*(?:翻[译譯]|译[者文詞词]|譯[者文詞]|校[对對]|润[色飾]|時[轴軸]|时间轴|translator|translated\s+by)\s*[:：/\-—]",
+    re.I,
+)
+
+
 def _netease_fetch_lyric(song_id: int, *, timeout: int = 8) -> str:
     """Fetch original-language lyric track (lrc.lyric only; never tlyric) from NetEase."""
     url = f"https://music.163.com/api/song/lyric?id={int(song_id)}&lv=1&kv=1&tv=-1"
@@ -3770,6 +4007,87 @@ def _netease_fetch_lyric(song_id: int, *, timeout: int = 8) -> str:
     except Exception as exc:
         log("[网易云] 歌词接口异常（id=%s）：%s" % (song_id, exc), "提示")
         return ""
+
+
+def _netease_fetch_lyric_with_tlyric(song_id: int, *, timeout: int = 8) -> tuple[str, str]:
+    """Fetch both lrc.lyric and tlyric.lyric from NetEase (used only when --bilingual is enabled)."""
+    url = f"https://music.163.com/api/song/lyric?id={int(song_id)}&lv=1&kv=1&tv=1"
+    try:
+        req = urllib.request.Request(url, headers=_NETEASE_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return "", ""
+        lrc = data.get("lrc")
+        tlyric = data.get("tlyric")
+        orig_raw = str(lrc.get("lyric") or "") if isinstance(lrc, dict) else ""
+        trans_raw = str(tlyric.get("lyric") or "") if isinstance(tlyric, dict) else ""
+        return orig_raw, trans_raw
+    except Exception as exc:
+        log("[网易云] 双语歌词接口异常（id=%s）：%s" % (song_id, exc), "提示")
+        return "", ""
+
+
+def pair_netease_tlyric(
+    orig_lines: list[str],
+    orig_starts: list[float] | None,
+    raw_tlyric: str,
+    *,
+    max_delta: float = 0.65,
+) -> list[str]:
+    """Align NetEase tlyric.lyric translations to original lyric lines by timestamp (or 1-to-1 fallback)."""
+    n = len(orig_lines or [])
+    if n == 0:
+        return []
+    raw = str(raw_tlyric or "").strip()
+    if not raw:
+        return [""] * n
+
+    timed_trans: list[tuple[float, str]] = []
+    plain_trans: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or _LRC_META_TAG_RE.match(s) or (s.startswith("{") and s.endswith("}")):
+            continue
+        ts_matches = list(_LRC_TS_TAG_RE.finditer(s))
+        body = _LRC_TS_TAG_RE.sub("", s).strip()
+        if not body or _NETEASE_INSTRUMENTAL_RE.search(body):
+            continue
+        if _NETEASE_CREDIT_LINE_RE.match(body) or _TLYRIC_CREDIT_RE.match(body) or _CC_STAGE_TAG_RE.match(body):
+            continue
+        if _sig_count(body) == 0:
+            continue
+        if ts_matches:
+            for m in ts_matches:
+                t_sec = int(m.group(1)) * 60.0 + float(m.group(2))
+                timed_trans.append((round(t_sec, 3), body))
+        else:
+            plain_trans.append(body)
+
+    paired = [""] * n
+    has_starts = isinstance(orig_starts, list) and len(orig_starts) == n
+    if has_starts and timed_trans:
+        timed_trans.sort(key=lambda item: item[0])
+        used: set[int] = set()
+        for i, stamp in enumerate(orig_starts):
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                continue
+            t0 = float(stamp)
+            best_j = None
+            best_diff = max_delta + 1e-6
+            for j, (tj, _txt) in enumerate(timed_trans):
+                if j in used:
+                    continue
+                diff = abs(tj - t0)
+                if diff <= max_delta and diff < best_diff:
+                    best_diff = diff
+                    best_j = j
+            if best_j is not None:
+                used.add(best_j)
+                paired[i] = timed_trans[best_j][1]
+    elif plain_trans and len(plain_trans) == n:
+        paired = list(plain_trans)
+    return paired
 
 
 def score_netease_candidate(
@@ -3837,16 +4155,17 @@ def score_netease_candidate(
     return round(score, 4) if score >= 0.55 else None
 
 
-def parse_netease_lyric(
+def parse_netease_lyric_bilingual(
     raw_lyric: str,
+    raw_tlyric: str = "",
     *,
     language: str = "",
     asr_text: str = "",
-) -> tuple[list[str], list[float] | None]:
-    """Parse NetEase lrc.lyric (synced LRC or plain text), strip credits & bilingual translations."""
+) -> tuple[list[str], list[float] | None, list[str]]:
+    """Parse NetEase lrc.lyric + optional tlyric.lyric, returning (primary_lines, starts, paired_translations)."""
     raw = str(raw_lyric or "").strip()
     if not raw or _NETEASE_INSTRUMENTAL_RE.search(raw):
-        return [], None
+        return [], None, []
 
     timed_rows: list[tuple[float, str]] = []
     plain_rows: list[str] = []
@@ -3881,18 +4200,36 @@ def parse_netease_lyric(
         lines = plain_rows
         starts = None
 
-    # 清理原词轨内可能混入的双语翻译行
-    lines, starts, _ = filter_bilingual_translation_lines(lines, starts=starts, language=language)
+    # 清理原词轨内可能混入的双语翻译行（并保留提取出的译文供双语模式使用）
+    lines, starts, inline_trans, _ = extract_bilingual_translations(lines, starts=starts, language=language)
 
     if len(lines) < 6 or sum(_sig_count(ln) for ln in lines) < 20:
-        return [], None
+        return [], None, []
 
     # 同语种时与初筛 ASR 做最低 bigram 重合度核验，防同名不同曲错配
     joined = " ".join(lines)
     if asr_text and _detect_text_lang(joined) and _detect_text_lang(joined) == _detect_text_lang(asr_text):
         if _char_overlap_ratio(joined, asr_text) < 0.08:
-            return [], None
+            return [], None, []
 
+    tlyric_paired = pair_netease_tlyric(lines, starts, raw_tlyric)
+    merged_trans = [
+        (tlyric_paired[i] or (inline_trans[i] if i < len(inline_trans) else ""))
+        for i in range(len(lines))
+    ]
+    return lines, starts, merged_trans
+
+
+def parse_netease_lyric(
+    raw_lyric: str,
+    *,
+    language: str = "",
+    asr_text: str = "",
+) -> tuple[list[str], list[float] | None]:
+    """Parse NetEase lrc.lyric (synced LRC or plain text), strip credits & bilingual translations."""
+    lines, starts, _trans = parse_netease_lyric_bilingual(
+        raw_lyric, "", language=language, asr_text=asr_text
+    )
     return lines, starts
 
 
@@ -3904,8 +4241,9 @@ def pick_netease_lyrics(
     asr_text: str = "",
     video_title: str = "",
     video_channel: str = "",
+    include_translation: bool = False,
 ) -> tuple[list[str] | None, dict | None]:
-    """Tier 2b lyrics source: NetEase Cloud Music public search + original-language LRC."""
+    """Tier 2b lyrics source: NetEase Cloud Music public search + original-language LRC (and optional tlyric)."""
     queries: list[str] = []
     raw_song = str(song or "").strip()
     if raw_song:
@@ -3939,10 +4277,19 @@ def pick_netease_lyrics(
 
     scored_cands.sort(key=lambda item: item[0], reverse=True)
     for sc, cand in scored_cands[:3]:
-        raw_lrc = _netease_fetch_lyric(cand["id"], timeout=8)
-        if not raw_lrc:
-            continue
-        lines, starts = parse_netease_lyric(raw_lrc, language=language, asr_text=asr_text)
+        if include_translation:
+            raw_lrc, raw_tlyric = _netease_fetch_lyric_with_tlyric(cand["id"], timeout=8)
+            if not raw_lrc:
+                continue
+            lines, starts, trans_list = parse_netease_lyric_bilingual(
+                raw_lrc, raw_tlyric, language=language, asr_text=asr_text
+            )
+        else:
+            raw_lrc = _netease_fetch_lyric(cand["id"], timeout=8)
+            if not raw_lrc:
+                continue
+            lines, starts = parse_netease_lyric(raw_lrc, language=language, asr_text=asr_text)
+            trans_list = []
         if not lines:
             continue
         detected = _detect_text_lang(" ".join(lines)) or language
@@ -3958,6 +4305,10 @@ def pick_netease_lyrics(
         }
         if starts is not None:
             meta["lrc_starts"] = starts
+        if include_translation and any(t.strip() for t in trans_list):
+            meta["lrc_trans"] = trans_list
+            log("[网易云] 双语副轨已配对 %d/%d 行译文"
+                % (sum(1 for t in trans_list if t.strip()), len(lines)))
         return lines, meta
 
     return None, None
@@ -4708,7 +5059,7 @@ def validate_ass_invariants(entries, ass_text):
             raise fail("ASS 体检失败：LayoutResX/Y 必须与 PlayResX/Y 一致")
 
     count = 0
-    tracks = {"KTV_UP": [], "KTV_DOWN": [], "KTV_MAIN": [], "KTV_TRANS": [], "KTV_NEXT": []}
+    tracks = {"KTV_UP": [], "KTV_DOWN": [], "KTV_MAIN": [], "KTV_TRANS": [], "KTV_NEXT": [], "Trans": []}
     holds = set()
     sweeps = {(e["sweep_style"], round(e["sweep_event_start"] * 100)): e
               for e in entries if "sweep_event_start" in e}
@@ -4719,6 +5070,11 @@ def validate_ass_invariants(entries, ass_text):
         if len(fields) != 10:
             raise fail("ASS 体检失败：Dialogue 字段不完整")
         start, end, style, body = fields[1], fields[2], fields[3], fields[9]
+        if style == "Trans":
+            if re.search(r"\\[kK][fF]?\d+", body):
+                raise fail(f"ASS 体检失败：Trans 副轨 {start} 不允许包含卡拉OK扫色标签")
+            tracks["Trans"].append((centiseconds(start), centiseconds(end)))
+            continue
         if not style.startswith("KTV_"):
             continue
         count += 1
@@ -5145,7 +5501,7 @@ def push_out_of_interludes(entries, wav_path, interludes, min_span=1.5, hop=0.02
 def build_ass(
     entries, *, mode: str, font: str, font_size: int, lead: float, title: str,
     font_scale: float = 1.0, play_res_x: int | None = None, play_res_y: int | None = None,
-    duration: float | None = None,
+    duration: float | None = None, bilingual_track: bool = False,
 ) -> str:
     """entries: [{text, trans, start, end, chars:[(s,e)...]}]"""
     play_res_x = PLAY_RES_X if play_res_x is None else int(play_res_x)
@@ -5237,11 +5593,21 @@ def build_ass(
             "Style: KTV_RUBY,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,%d,%d,2,%d,%d,0,1"
             % (font, ruby_px, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, ruby_outline, ruby_shadow, m60, m60)
         )
+    emit_trans_subtrack = bool(
+        bilingual_track and mode != "bilingual" and any((e.get("trans") or "").strip() for e in entries)
+    )
+    trans_sub_px = max(26, int(font_size * 0.56))
+    trans_sub_mv = 44
+    if emit_trans_subtrack:
+        lines.append(
+            "Style: Trans,%s,%d,%s,%s,%s,%s,0,0,0,0,100,100,1,0,1,3,2,2,%d,%d,%d,1"
+            % (font, trans_sub_px, ASS_BASE, ASS_BASE, ASS_OUTLINE, ASS_SHADOW, m60, m60, trans_sub_mv)
+        )
     lines.append("")
     lines.append("[Events]")
     lines.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
 
-    track_end = {"KTV_UP": 0.0, "KTV_DOWN": 0.0}
+    track_end = {"KTV_UP": 0.0, "KTV_DOWN": 0.0, "Trans": 0.0}
     main_mv = 300 if mode == "next" else 150
     gap_px = 10
 
@@ -5505,6 +5871,27 @@ def build_ass(
                                    + sweep))
             _emit_ruby(e, text, appear_start, display_end, margin_v=mv, line_scale=main_scale)
             track_end[name] = display_end
+        if emit_trans_subtrack:
+            trans = (e.get("trans") or "").strip()
+            if trans:
+                t_start = max(start, track_end.get("Trans", 0.0) + 0.02)
+                next_trans_start = None
+                for j in range(i + 1, len(ordered)):
+                    if (ordered[j].get("trans") or "").strip():
+                        next_trans_start = float(ordered[j]["start"])
+                        break
+                t_end = display_end
+                if next_trans_start is not None:
+                    t_end = min(t_end, next_trans_start - 0.02)
+                if t_end > t_start + 0.05:
+                    t_scale = lyric_line_scale(trans, font, trans_sub_px, font_scale, play_res_x)
+                    t_scale_tags = ass_scale_tags(t_scale)
+                    lines.append(_dialogue(
+                        2, t_start, t_end, "Trans",
+                        "{\\an2\\pos(%d,%d)%s}%s"
+                        % (play_res_x // 2, play_res_y - trans_sub_mv, t_scale_tags, ass_escape(trans)),
+                    ))
+                    track_end["Trans"] = t_end
         display_metadata.append((e, appear_start, start, end, event_start, style, display_end))
 
     ass_lines = _enforce_ass_track_non_overlap(lines)
@@ -5533,6 +5920,7 @@ def _enforce_ass_track_non_overlap(lines: list[str]) -> list[str]:
         "KTV_MAIN_PRE": "MAIN",
         "KTV_NEXT": "NEXT",
         "KTV_TRANS": "TRANS",
+        "Trans": "TRANS_SUB",
     }
     parsed: list[tuple[int, str, float, float, list[str]]] = []
     for idx, ln in enumerate(lines):
@@ -5827,6 +6215,8 @@ def _pipeline(args, *, budget=None) -> dict:
 
     offline_text = bool(args.offline_text)
     bilingual = args.mode in ("bilingual", "auto")
+    bilingual_track = bool(getattr(args, "bilingual", False))
+    tail_extend_enabled = bool(getattr(args, "tail_extend", True))
 
     song = (args.song or "").strip()
     source_url = (getattr(args, "source", "") or "").strip()
@@ -5960,6 +6350,7 @@ def _pipeline(args, *, budget=None) -> dict:
             language=lang_code, asr_text=asr_ref_text,
             video_title=video_title_hint or video.stem,
             video_channel=video_channel_hint,
+            include_translation=bilingual_track,
         )
         if ne_lines:
             lrc_lines, lrc_meta = ne_lines, ne_meta
@@ -6010,21 +6401,44 @@ def _pipeline(args, *, budget=None) -> dict:
         if use_lrc and lyrics_source_used == "lrclib":
             lrc_meta = hydrate_lrc_starts(lyrics_cache, song, lrc_lines, lrc_meta)
         # 统一覆盖 lrclib / netease / video_cc / video_desc 的双语翻译行清洗（同时间戳双语去重 + 交替/整段翻译过滤）
+        lrc_trans: list[str] | None = None
+        if bilingual_track and isinstance(lrc_meta, dict) and isinstance(lrc_meta.get("lrc_trans"), list):
+            if len(lrc_meta["lrc_trans"]) == len(lrc_lines):
+                lrc_trans = [str(x or "").strip() for x in lrc_meta["lrc_trans"]]
         if lyrics_source_used in {"lrclib", "netease", "video_cc", "video_desc"}:
-            clean_lrc, clean_starts, dropped_bi = filter_bilingual_translation_lines(
-                lrc_lines,
-                starts=(lrc_meta or {}).get("lrc_starts"),
-                language=lang_code,
-            )
-            if dropped_bi > 0 and clean_lrc:
-                log("[双语清洗] 从 %s 剔除 %d 行异语种翻译（保留 %d 行主唱原词）"
-                    % (lyrics_source_used, dropped_bi, len(clean_lrc)), "提示")
-                lrc_lines = clean_lrc
-                if isinstance(lrc_meta, dict) and clean_starts is not None:
-                    lrc_meta = dict(lrc_meta)
-                    lrc_meta["lrc_starts"] = clean_starts
+            if bilingual_track:
+                if lrc_trans is None:
+                    clean_lrc, clean_starts, extracted_trans, dropped_bi = extract_bilingual_translations(
+                        lrc_lines,
+                        starts=(lrc_meta or {}).get("lrc_starts"),
+                        language=lang_code,
+                    )
+                    if dropped_bi > 0 and clean_lrc:
+                        log("[双语副轨] 从 %s 提取 %d 行并行译文（主唱原词 %d 行，不送入对齐器）"
+                            % (lyrics_source_used, sum(1 for t in extracted_trans if t.strip()), len(clean_lrc)), "提示")
+                        lrc_lines = clean_lrc
+                        lrc_trans = extracted_trans
+                        if isinstance(lrc_meta, dict) and clean_starts is not None:
+                            lrc_meta = dict(lrc_meta)
+                            lrc_meta["lrc_starts"] = clean_starts
+            else:
+                clean_lrc, clean_starts, dropped_bi = filter_bilingual_translation_lines(
+                    lrc_lines,
+                    starts=(lrc_meta or {}).get("lrc_starts"),
+                    language=lang_code,
+                )
+                if dropped_bi > 0 and clean_lrc:
+                    log("[双语清洗] 从 %s 剔除 %d 行异语种翻译（保留 %d 行主唱原词）"
+                        % (lyrics_source_used, dropped_bi, len(clean_lrc)), "提示")
+                    lrc_lines = clean_lrc
+                    if isinstance(lrc_meta, dict) and clean_starts is not None:
+                        lrc_meta = dict(lrc_meta)
+                        lrc_meta["lrc_starts"] = clean_starts
         log("[信息] 使用歌词文本：%s" % (lrc_meta or {}).get("source", "?"))
-        fixed = [{"text": t, "trans": ""} for t in lrc_lines]
+        fixed = [
+            {"text": t, "trans": (lrc_trans[i] if (bilingual_track and lrc_trans and i < len(lrc_trans)) else "")}
+            for i, t in enumerate(lrc_lines)
+        ]
         starts = (lrc_meta or {}).get("lrc_starts")
         if isinstance(starts, list) and len(starts) == len(fixed):
             for line, stamp in zip(fixed, starts):
@@ -6186,7 +6600,16 @@ def _pipeline(args, *, budget=None) -> dict:
             model = None
             release_cuda_memory()
             seams = detect_interlude_silences(activity, min_len=0.10 if lang_code == "en" else 0.18)
-            entries = align_lyrics(ctc_fixed, vocals, interludes, read_wav=read_wav_mono,
+            saved_trans = {}
+            align_input = []
+            for idx_line, line in enumerate(ctc_fixed):
+                tr_val = (line.get("trans") or "").strip()
+                if tr_val:
+                    saved_trans[idx_line] = tr_val
+                clean_line = {k: v for k, v in line.items() if k != "trans"}
+                clean_line["_bilingual_idx"] = idx_line
+                align_input.append(clean_line)
+            entries = align_lyrics(align_input, vocals, interludes, read_wav=read_wav_mono,
                                    device=device, log=log, language=lang_code, asr_words=anchors,
                                    seam_silences=seams, collect_metrics=True, activity=activity,
                                    **({"echo_gate_db": args.echo_gate_db}
@@ -6195,6 +6618,8 @@ def _pipeline(args, *, budget=None) -> dict:
             if not entries:
                 raise ValueError("MMS_FA 未返回可用歌词行")
             for entry in entries:
+                b_idx = entry.pop("_bilingual_idx", None)
+                entry["trans"] = saved_trans.get(b_idx, "")
                 reason = entry.get("_alignment_fallback")
                 if reason and reason not in fallback_reasons:
                     fallback_reasons.append(reason)
@@ -6240,11 +6665,29 @@ def _pipeline(args, *, budget=None) -> dict:
 
     offset = getattr(args, "offset", 0.0)
     tail_stats = None
+    vocal_tail_stats = {
+        "enabled": tail_extend_enabled,
+        "extended_lines": 0,
+        "avg_extend_sec": 0.0,
+        "max_extend_sec": 0.0,
+        "total_extend_sec": 0.0,
+    }
     if alignment == "mms_fa":
         smoothed = smooth_low_confidence_sweeps(entries, activity, language=lang_code)
         if smoothed:
             log(f"[扫色] {smoothed} 句按发音单位平滑")
         smooth_short_char_spans(entries, minimum=0.05)
+        if tail_extend_enabled and vocals:
+            vocal_tail_stats = extend_sustained_vocal_tails(entries, vocals)
+            if vocal_tail_stats["extended_lines"]:
+                log(
+                    "[拖音延展] 延展 %d 句（平均 +%.3fs，最大 +%.3fs）"
+                    % (
+                        vocal_tail_stats["extended_lines"],
+                        vocal_tail_stats["avg_extend_sec"],
+                        vocal_tail_stats["max_extend_sec"],
+                    )
+                )
         repair_sweep_edges(entries, acoustic_repair=False)
         entries = shift_ctc_timeline(entries, offset, duration)
         issues = audit_timeline(entries, duration, activity, lang_code, offset=offset)
@@ -6308,6 +6751,7 @@ def _pipeline(args, *, budget=None) -> dict:
         play_res_x=play_res_x,
         play_res_y=play_res_y,
         duration=duration,
+        bilingual_track=bilingual_track,
     )
     validate_ass_invariants(entries, ass_text)
     ass_file = work / "ktv.ass"
@@ -6353,12 +6797,19 @@ def _pipeline(args, *, budget=None) -> dict:
     )
     log("字幕写入：%s（%d 行）" % (ass_file, ass_text.count("Dialogue:")))
 
+    bilingual_lines_count = (
+        sum(1 for e in entries if (e.get("trans") or "").strip())
+        if (bilingual_track or mode_effective == "bilingual") else 0
+    )
     result_fields = {
         "lyrics_source": lyrics_source_used,
         "warnings": warnings,
         "timeline_warnings": issues,
         "alignment_fallback_reason": fallback_reasons,
         "aligner_checkpoint": str(aligner_ckpt) if aligner_ckpt and alignment == "mms_fa" else None,
+        "vocal_tail_extend": vocal_tail_stats,
+        "bilingual_enabled": bilingual_track,
+        "bilingual_lines_count": bilingual_lines_count,
     }
     (work / "meta.json").write_text(
         json.dumps(
@@ -6564,6 +7015,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--aligner-ckpt", type=Path,
                    help="微调 .pt 权重（未指定时 ja 优先 song-mms-v5-ja.pt，其余依次尝试 v4、v3.5、v3、v2；baseline 使用原版）")
     p.add_argument("--echo-gate-db", type=echo_gate_db_arg, help="双头模型尾音 RMS 相对门限（默认 -12 dB）")
+    p.add_argument("--tail-extend", dest="tail_extend", action="store_true", default=True,
+                   help="开启长拖音句尾 F0/谐波安全延展（默认开启）")
+    p.add_argument("--no-tail-extend", dest="tail_extend", action="store_false",
+                   help="关闭长拖音句尾 F0/谐波安全延展")
+    p.add_argument("--bilingual", action="store_true", default=False,
+                   help="开启双语字幕副轨（默认关闭）：从网易云 tlyric / LRCLIB / 视频 CC 提取并行译文并在主词下方独立渲染 Trans 副轨")
     p.add_argument("--asr-device", choices=["auto", "cpu"], default="auto", help="auto=有 CUDA 用 GPU")
     p.add_argument("--language", default="", help="歌词语言（如 ja/zh/en），留空自动检测")
     p.add_argument("--max-height", type=nonnegative_int, default=1080,

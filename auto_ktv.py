@@ -586,6 +586,10 @@ def _run_song(song: str, args) -> dict:
         argv += ["--lyrics-source", args.lyrics_source]
     if args.offline_text:
         argv += ["--offline-text"]
+    if getattr(args, "bilingual", False):
+        argv += ["--bilingual"]
+    if not getattr(args, "tail_extend", True):
+        argv += ["--no-tail-extend"]
     if args.font:
         argv += ["--font", args.font]
     if args.crf is not None:
@@ -862,6 +866,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lyrics-source", default="auto", choices=["auto", "lrc", "asr"])
     p.add_argument("--lyrics", type=Path, help="UTF-8 纯文本或 LRC 歌词文件")
     p.add_argument("--offline-text", action="store_true")
+    p.add_argument("--bilingual", action="store_true", default=False,
+                   help="开启双语字幕副轨（默认关闭，不把译文送入声学对齐）")
+    p.add_argument("--tail-extend", dest="tail_extend", action="store_true", default=True,
+                   help="开启长拖音句尾 F0/谐波安全延展（默认开启）")
+    p.add_argument("--no-tail-extend", dest="tail_extend", action="store_false",
+                   help="关闭长拖音句尾 F0/谐波安全延展")
     p.add_argument("--font", default="SimHei")
     p.add_argument("--crf", type=int, default=None)
     p.add_argument("--upload", action="store_true", help="真的投稿（不加就是 dry-run）")
