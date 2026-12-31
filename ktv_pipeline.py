@@ -1148,7 +1148,7 @@ def score_mv_candidate(cand: dict, song: str = "", rank: int = 0) -> float:
     if isinstance(dur, (int, float)) and dur > 0:
         if 90.0 <= float(dur) <= 480.0:
             score += 12.0
-        elif 60.0 <= float(dur) < 90.0 or 480.0 < float(dur) <= 600.0:
+        elif 60.0 <= float(dur) < 90.0 or 480.0 < float(dur) <= 900.0:
             score += 5.0
         else:
             score -= 20.0
@@ -1855,6 +1855,21 @@ def audit_timeline(entries, duration, activity=None, language="", *, offset=0.0)
                 if kind == "wait":
                     raise fail(f"INV-4 {label} 句内静默等待超过 1.5s")
                 warnings.append(f"INV-4 {label} 扫色内连续低能量 {left:.2f}–{right:.2f}s")
+    confs = [
+        float(row["_ctc_confidence"])
+        for row in entries
+        if isinstance(row.get("_ctc_confidence"), (int, float))
+        and not isinstance(row.get("_ctc_confidence"), bool)
+        and math.isfinite(float(row["_ctc_confidence"]))
+    ]
+    if len(confs) >= 8:
+        mean_conf = statistics.mean(confs)
+        low_ratio = sum(1 for c in confs if c < 0.25) / len(confs)
+        if mean_conf < 0.22 and low_ratio >= 0.70:
+            warnings.append(
+                f"INV-5 整曲声学对齐置信度过低（均值 {mean_conf:.2f}，{low_ratio * 100:.0f}% 句 < 0.25），"
+                "疑似歌词语种或曲目与人声不匹配"
+            )
     return warnings
 
 
@@ -4535,6 +4550,19 @@ def _select_cc_track(subtitles: dict, language: str = "") -> tuple[str, dict] | 
     return None, None
 
 
+def infer_title_language_hint(song: str = "", video_title: str = "") -> str:
+    """Infer an unambiguous native singing language prior from song/video titles before Whisper ASR.
+
+    Only uses script signals that cannot be confused with other languages (Japanese Kana -> 'ja'),
+    after stripping bracketed metadata tags so fan-sub labels like '(中字)' never cause false hints.
+    """
+    for raw in (song, video_title):
+        cleaned = _strip_query_bracket_gloss(str(raw or ""))
+        if cleaned and re.search(r"[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f]", cleaned):
+            return "ja"
+    return ""
+
+
 def pick_video_lyrics(
     source_url: str,
     proxy=None,
@@ -4543,14 +4571,45 @@ def pick_video_lyrics(
     language: str = "",
     asr_text: str = "",
     video_desc: str = "",
+    song: str = "",
+    video_title: str = "",
+    explicit_language: bool = False,
 ) -> tuple[list[str] | None, dict | None, str]:
     """Tier 3 lyrics extractor: creator CC soft subtitles first, then video description lyrics."""
     meta = _fetch_video_metadata_json(source_url, proxy, cookies) if source_url else None
     subtitles = (meta or {}).get("subtitles") or {}
     desc_text = str((meta or {}).get("description") or video_desc or "").strip()
+    effective_lang = language_code(language) if language else ""
+
+    # 防 Whisper 英文翻译漂移：未显式指定 --language 且当前猜测为 en/空 时，
+    # 若原视频标题假名、视频声明语种或简介原词块明确指向 ja/zh，则优先按原唱母语选轨而非英文翻译轨。
+    if not explicit_language and effective_lang in {"", "en"}:
+        native_candidates: list[str] = []
+        title_hint = infer_title_language_hint(song, str((meta or {}).get("title") or video_title))
+        if title_hint:
+            native_candidates.append(title_hint)
+        meta_lang = language_code(str((meta or {}).get("language") or ""))
+        if meta_lang in {"ja", "zh"} and meta_lang not in native_candidates:
+            native_candidates.append(meta_lang)
+        if desc_text and not native_candidates:
+            probe_desc = extract_lyrics_from_description(desc_text, language="", asr_text="")
+            if len(probe_desc) >= 6:
+                desc_lang = _detect_text_lang(" ".join(probe_desc))
+                if desc_lang in {"ja", "zh"}:
+                    native_candidates.append(desc_lang)
+        for cand_lang in native_candidates:
+            if _select_cc_track(subtitles, language=cand_lang)[0]:
+                if effective_lang and effective_lang != cand_lang:
+                    log("[视频CC] 检测到原视频母语信号（%s），优先选用原唱语言软字幕而非 %s 翻译轨"
+                        % (cand_lang, effective_lang))
+                effective_lang = cand_lang
+                break
+        else:
+            if native_candidates and not _select_cc_track(subtitles, language=effective_lang)[0]:
+                effective_lang = native_candidates[0]
 
     # 3a) Creator-uploaded CC soft subtitles (never automatic_captions)
-    lang_key, track = _select_cc_track(subtitles, language=language)
+    lang_key, track = _select_cc_track(subtitles, language=effective_lang)
     if track and track.get("url"):
         try:
             req = urllib.request.Request(
@@ -4565,7 +4624,7 @@ def pick_video_lyrics(
             if len(lines) >= 6:
                 joined = " ".join(lines)
                 if not asr_text or _detect_text_lang(joined) != _detect_text_lang(asr_text) or _char_overlap_ratio(joined, asr_text) >= 0.12:
-                    detected = language_code(lang_key) or _detect_text_lang(joined) or language
+                    detected = language_code(lang_key) or _detect_text_lang(joined) or effective_lang
                     log("[视频CC] 从原视频软字幕提取 %d 行歌词（轨 %s）" % (len(lines), lang_key))
                     return lines, {
                         "source": f"video_cc/{lang_key}",
@@ -4577,9 +4636,14 @@ def pick_video_lyrics(
 
     # 3b) Video description lyrics block
     if desc_text:
-        desc_lines = extract_lyrics_from_description(desc_text, language=language, asr_text=asr_text)
+        desc_lang_target = effective_lang
+        if not explicit_language and desc_lang_target == "en":
+            probe_desc = extract_lyrics_from_description(desc_text, language="", asr_text="")
+            if len(probe_desc) >= 8 and _detect_text_lang(" ".join(probe_desc)) in {"ja", "zh"}:
+                desc_lang_target = _detect_text_lang(" ".join(probe_desc))
+        desc_lines = extract_lyrics_from_description(desc_text, language=desc_lang_target, asr_text=asr_text)
         if len(desc_lines) >= 8:
-            detected = _detect_text_lang(" ".join(desc_lines)) or language
+            detected = _detect_text_lang(" ".join(desc_lines)) or desc_lang_target
             log("[视频简介] 从原视频简介提取 %d 行歌词" % len(desc_lines))
             return desc_lines, {
                 "source": "video_desc",
@@ -6080,14 +6144,20 @@ def find_biliup():
     return which_tool("biliup", "BILIUP_BIN")
 
 
+def default_biliup_submit(requested: str = "") -> str:
+    raw = str(requested or os.environ.get("KTV_BILIUP_SUBMIT") or "web").strip().lower()
+    return raw if raw in ("web", "app", "client") else "web"
+
+
 def upload_to_bilibili(video: Path, cover, meta, *, source_url, tid: int, dtime: int, cookie, dry_run: bool,
-                       copyright: int = 0, dtime_ts: int | None = None):
+                       copyright: int = 0, dtime_ts: int | None = None, submit: str = ""):
     exe = find_biliup()
     tags = ",".join(meta["tags"][:10]) if meta.get("tags") else "KTV,音乐"
+    submit_mode = default_biliup_submit(submit)
     cmd = [exe or "biliup"]
     if cookie:
         cmd += ["-u", cookie]
-    cmd += ["upload", str(video)]
+    cmd += ["upload", "--submit", submit_mode, str(video)]
     cmd += ["--title", (meta.get("title") or video.stem)[:80]]
     cmd += ["--desc", (meta.get("desc") or "")[:2000]]
     cmd += ["--tag", tags]
@@ -6338,6 +6408,11 @@ def _pipeline(args, *, budget=None) -> dict:
             lang_code = "ja"
         elif re.search(r"[\u3400-\u9fff]", "".join(lrc_lines)):
             lang_code = "zh"
+    if not lang_code:
+        title_lang_hint = infer_title_language_hint(song, video_title_hint)
+        if title_lang_hint:
+            lang_code = title_lang_hint
+            log("[语言先验] 从歌名/视频标题识别到日语假名，锁定 ASR 语言=%s（防英文翻译漂移）" % lang_code)
     model = result = None
     rough = []
     globals()["STRICT_VAD"] = bool(getattr(args, "strict_vad", False))
@@ -6387,6 +6462,8 @@ def _pipeline(args, *, budget=None) -> dict:
         vid_lines, vid_meta, vid_kind = pick_video_lyrics(
             source_url, args.proxy, args.cookies_from_browser,
             language=lang_code, asr_text=asr_ref_text, video_desc=video_desc_hint,
+            song=song, video_title=video_title_hint or video.stem,
+            explicit_language=bool(args.language),
         )
         if vid_lines:
             lrc_lines, lrc_meta = vid_lines, vid_meta
@@ -6573,7 +6650,11 @@ def _pipeline(args, *, budget=None) -> dict:
                 vocals = separate_vocals(wav, work / "demucs", device, song=song)
             if vocals is None:
                 raise fail("缺少可用的 Demucs 人声")
-            has_vocal_transcript = asr_audio == vocals and result is not None
+            has_vocal_transcript = (
+                asr_audio == vocals
+                and result is not None
+                and (not lang_code or language_code(getattr(result, "language", None)) == lang_code)
+            )
             asr_audio = vocals
             activity = VocalActivityProfile(*read_wav_mono(vocals))
             interludes = detect_interlude_silences(activity)
@@ -7052,7 +7133,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="yt-dlp 视频最大高度（默认 1080；要 4K 传 2160，0=不限制）")
     p.add_argument("--search-count", type=int, default=5, help="搜索候选条数（会先播给模型看）")
     p.add_argument("--min-duration", type=float, default=60.0, help="候选最短时长（秒）")
-    p.add_argument("--max-duration", type=duration_limit, default=600.0, help="候选及实际时长上限（秒），0 不限")
+    p.add_argument("--max-duration", type=duration_limit, default=900.0, help="候选及实际时长上限（秒），0 不限")
     p.add_argument("--proxy", default="", help="yt-dlp 代理，如 http://127.0.0.1:7890")
     p.add_argument("--cookies-from-browser", default="", help="yt-dlp 读取浏览器 Cookie，如 chrome/edge/firefox")
     p.add_argument("--lyrics-source", choices=["auto", "lrc", "asr"], default="auto",

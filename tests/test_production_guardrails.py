@@ -423,3 +423,104 @@ def test_cli_prune_cache_standalone(tmp_path, monkeypatch, capsys):
     assert "【缓存清理】" in out
     assert not old_mv.exists()
     assert kept_out.exists()
+
+
+# ---------------------------------------------------------------- 5. Anti-Whisper English translation drift & INV-5
+
+
+def test_infer_title_language_hint_detects_kana_and_ignores_bracket_tags():
+    assert kp.infer_title_language_hint("tayori 月の唄") == "ja"
+    assert kp.infer_title_language_hint("YOASOBI アイドル") == "ja"
+    assert kp.infer_title_language_hint("Moon Serenade", "tayori - 月の唄 (Official Video)") == "ja"
+    # Bracketed fan-sub tags must NOT trigger false JA hint on English/Chinese songs
+    assert kp.infer_title_language_hint("Michael Jackson - Thriller (日本語字幕)") == ""
+    assert kp.infer_title_language_hint("周杰伦 晴天", "Jay Chou - Sunny Day") == ""
+
+
+def test_pick_video_lyrics_prefers_native_cc_over_english_translation_when_whisper_drifts(monkeypatch):
+    fake_meta = {
+        "title": "Artist - Moon Serenade",
+        "language": "ja",
+        "description": "■Lyrics\n知らない街の音に耳を澄ませ\n夜の風がそっと日々を掠め取っては\n気のないふりで背を向けた箱庭に\n君だけの温度がただ確かにあった\n行き先はもう照らせないサテライト\n辿った道のりに輝きを求めて\n飲み干したはずのガラス瓶の底\n傾けて零した一滴\n",
+        "subtitles": {
+            "en": [{"ext": "vtt", "url": "https://sub.test/en.vtt"}],
+            "ja-ABEK-LQ5PvM": [{"ext": "vtt", "url": "https://sub.test/ja.vtt"}],
+        },
+    }
+    en_vtt = "WEBVTT\n\n" + "\n\n".join(
+        f"00:0{i}.000 --> 00:0{i}.800\nEnglish translated line number {i}" for i in range(1, 8)
+    )
+    ja_vtt = "WEBVTT\n\n" + "\n\n".join(
+        f"00:0{i}.000 --> 00:0{i}.800\n知らない街の音に耳を澄ませ{i}" for i in range(1, 8)
+    )
+
+    monkeypatch.setattr(kp, "_fetch_video_metadata_json", lambda *a, **kw: fake_meta)
+
+    class _FakeResp:
+        def __init__(self, body: str):
+            self._body = body.encode("utf-8")
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(
+        kp.urllib.request,
+        "urlopen",
+        lambda req, timeout=12: _FakeResp(ja_vtt if "ja.vtt" in req.full_url else en_vtt),
+    )
+
+    # Whisper drifted to language="en" (explicit_language=False) -> must pick native JA CC track
+    lines, meta, kind = kp.pick_video_lyrics(
+        "https://www.youtube.com/watch?v=demo1234567",
+        language="en",
+        asr_text="Listen closely to the sound of the town",
+        song="tayori 月の唄",
+        explicit_language=False,
+    )
+    assert kind == "video_cc"
+    assert meta["source"] == "video_cc/ja-ABEK-LQ5PvM"
+    assert meta["language"] == "ja"
+    assert lines[0].startswith("知らない街")
+
+    # Explicit --language en -> strictly respects user choice
+    lines_en, meta_en, kind_en = kp.pick_video_lyrics(
+        "https://www.youtube.com/watch?v=demo1234567",
+        language="en",
+        asr_text="English translated line number 1 2 3 4 5 6 7",
+        song="tayori 月の唄",
+        explicit_language=True,
+    )
+    assert kind_en == "video_cc"
+    assert meta_en["source"] == "video_cc/en"
+    assert lines_en[0].startswith("English translated")
+
+
+def test_audit_timeline_inv5_flags_whole_song_acoustic_mismatch_and_allows_normal():
+    def _mk_entries(confs):
+        rows = []
+        for i, c in enumerate(confs):
+            s = 2.0 + i * 3.0
+            e = s + 2.0
+            rows.append({
+                "text": "あいうえお",
+                "start": s,
+                "end": e,
+                "chars": [(s + j * 0.4, s + (j + 1) * 0.4) for j in range(5)],
+                "_ctc_confidence": c,
+            })
+        return rows
+
+    bad = _mk_entries([0.18, 0.20, 0.19, 0.22, 0.15, 0.21, 0.23, 0.17, 0.24, 0.26])
+    warns_bad = kp.audit_timeline(bad, duration=60.0, language="ja")
+    assert any("INV-5" in w for w in warns_bad)
+
+    normal = _mk_entries([0.55, 0.42, 0.61, 0.21, 0.48, 0.39, 0.50, 0.44, 0.35, 0.60])
+    warns_ok = kp.audit_timeline(normal, duration=60.0, language="ja")
+    assert not any("INV-5" in w for w in warns_ok)
+
