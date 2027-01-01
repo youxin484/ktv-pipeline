@@ -136,12 +136,12 @@ Director: Staff C
 #JPop #OfficialMV
 
 【歌詞】
-夜空に浮かぶ星を見上げて
-君の声を思い出していた
-遠い街の灯りが揺れる
-この手を伸ばせば届くかな
-変わらない想いを胸に抱いて
-明日へと歩いていくよ
+資料の番号を照合します
+用紙を机の上に並べます
+右側の箱を開けて確認します
+測定値を表に書き込みます
+作業の結果を明日報告します
+終わったら扉を閉めてください
 涙のあとに光が差す
 きっとまた会えるから
 
@@ -149,7 +149,7 @@ Follow us @artist_official
 """
     extracted = kp.extract_lyrics_from_description(desc, language="ja")
     assert len(extracted) == 8
-    assert extracted[0] == "夜空に浮かぶ星を見上げて"
+    assert extracted[0] == "資料の番号を照合します"
     assert not any("https://" in ln or "Director:" in ln or "#JPop" in ln for ln in extracted)
 
 
@@ -292,14 +292,14 @@ def test_four_tier_lyrics_funnel_priority_and_qwen3_fallback(monkeypatch, tmp_pa
 def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_preserves_jpop_hooks():
     # 1) 同时间戳（间隔 <= 0.15s）日英双语 LRC/CC 去重
     same_ts_lines = [
-        "振り返る道 遠くの空も透き通る鮮やかさで",
-        "Looking back at the road, the distant sky is clear and vivid",
-        "明日へ進む先も 悲しみと不安交差する日も",
-        "Even on the path to tomorrow, even when sadness and anxiety cross",
-        "隣にいるよ どんな時も 手を取り合って",
-        "I am right next to you, holding hands at any time",
-        "君と僕 すべてが宝物",
-        "You and me, everything is a treasure",
+        "机の上に箱を置いて番号を確認します",
+        "We put a box on the desk and check the number",
+        "紙の順番を見ながら記録を整理します",
+        "Arrange the records while checking the order of papers",
+        "次に工具を一つずつ点検します",
+        "Next we inspect each tool",
+        "作業を終えて帰ります",
+        "We finish our work and return",
     ]
     same_ts_starts = [10.0, 10.0, 15.2, 15.30, 20.5, 20.55, 25.0, 25.0]
     cleaned, cleaned_starts, dropped = kp.filter_bilingual_translation_lines(
@@ -307,21 +307,21 @@ def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_pre
     )
     assert dropped == 4
     assert len(cleaned) == 4 and len(cleaned_starts) == 4
-    assert cleaned[0].startswith("振り返る道") and cleaned[-1].startswith("君と僕")
+    assert cleaned[0] == same_ts_lines[0] and cleaned[-1].startswith("作業を終えて")
     assert cleaned_starts == [10.0, 15.2, 20.5, 25.0]
 
     # 2) 无时间戳交替日英双语 CC/简介（一行日语一行英文）
     alt_lines = [
-        "夜空に浮かぶ星を見上げて",
-        "Looking up at the stars floating in the night sky",
-        "君の声を思い出していた",
-        "I was remembering your voice",
-        "遠い街の灯りが揺れる",
-        "The lights of the distant town are swaying",
-        "この手を伸ばせば届くかな",
-        "If I reach out this hand, will it reach you",
-        "変わらない想いを胸に抱いて",
-        "Holding unchanging feelings in my chest",
+        "資料の番号を照合します",
+        "Compare the numbers of the documents",
+        "用紙を机の上に並べます",
+        "Arrange the sheets on the desk",
+        "右側の箱を開けて確認します",
+        "Open the right box and inspect it",
+        "測定値を表に書き込みます",
+        "Write measurements into the table",
+        "作業の結果を明日報告します",
+        "Report the results tomorrow",
     ]
     c_alt, _, d_alt = kp.filter_bilingual_translation_lines(alt_lines, language="ja")
     assert d_alt == 5 and len(c_alt) == 5
@@ -329,40 +329,40 @@ def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_pre
 
     # 3) 整段日语后紧跟整段英文翻译（YouTube 简介常见双语段落）
     ja_block = [
-        "夜空に浮かぶ星を見上げて",
-        "君の声を思い出していた",
-        "遠い街の灯りが揺れる",
-        "この手を伸ばせば届くかな",
-        "変わらない想いを胸に抱いて",
-        "明日へと歩いていくよ",
+        "資料の番号を照合します",
+        "用紙を机の上に並べます",
+        "右側の箱を開けて確認します",
+        "測定値を表に書き込みます",
+        "作業の結果を明日報告します",
+        "終わったら扉を閉めてください",
     ]
     en_block = [
-        "Looking up at the stars in the night sky",
-        "I kept remembering your gentle voice",
-        "The lights of the faraway town sway",
-        "Will it reach if I stretch out my hand",
-        "Holding these unchanging feelings close",
-        "I will keep walking toward tomorrow",
+        "Compare the document numbers",
+        "Arrange the papers on the desk",
+        "Open the box on the right and inspect it",
+        "Write the measurement into the table",
+        "Report the result tomorrow",
+        "Close the door when finished",
     ]
     c_blk, _, d_blk = kp.filter_bilingual_translation_lines(ja_block + en_block, language="ja")
     assert d_blk == 6 and c_blk == ja_block
 
     # 4) 正常 J-Pop 零星夹杂英文副歌短句绝不误删
     jpop_lines = [
-        "努力 未来 a beautiful star",
-        "ランドリー今日はガラ空きでラッキーデイ",
-        "かったりい油汚れもこれでバイバイ",
-        "誰だ誰だ頭の中呼びかける声は",
-        "あれが欲しいこれが欲しいと歌っている",
-        "幸せになりたい楽して生きていたい",
-        "この手に掴みたいあなたのその胸の中",
+        "記録 手順 a new test",
+        "機械の箱を机の横に置きます",
+        "青色の紙を棚の上に並べます",
+        "今日の記録を三つの欄に分けます",
+        "小さな工具を順番に点検しています",
+        "次の段階では時間を正確に測ります",
+        "表示された文字を画面の端まで読みます",
         "Oh yeah let's go!",
-        "ハッピーで埋め尽くしてレストインピースまで行こうぜ",
-        "いつか見た地獄もいいところ愛をばら撒いて",
-        "アイラブユー貶してくれ全部奪って笑ってくれマイハニー",
+        "机の上の各部品を写真で確認してから戻します",
+        "新しい手順を説明してから全員で試します",
+        "作業が終わったら番号を書いて箱を閉じてください",
         "Baby hold my hand",
-        "努力 未来 a beautiful star",
-        "なんか忘れちゃってんだ",
+        "記録 手順 a new test",
+        "次の測定を開始します",
     ]
     c_jpop, _, d_jpop = kp.filter_bilingual_translation_lines(jpop_lines, language="ja")
     assert d_jpop == 0 and c_jpop == jpop_lines
@@ -370,10 +370,10 @@ def test_bilingual_translation_filter_handles_same_ts_alternating_blocks_and_pre
 
 def test_qwen3_lang_hint_and_description_tracklist_rejection():
     ja_rough = [
-        {"text": "お手をなでてゆく"},
-        {"text": "すっと心地よい風"},
-        {"text": "振り返る道 遠くの空も透き通る鮮やかさで"},
-        {"text": "はじめて尽くしだよ"},
+        {"text": "資料を並べておく"},
+        {"text": "道具を棚に置いた"},
+        {"text": "机の上に箱を置いて番号を確認します"},
+        {"text": "新しい番号を読む"},
     ]
     assert kp._infer_qwen3_language_hint(ja_rough, fallback_lang="en") == "ja"
 
@@ -453,34 +453,34 @@ def test_netease_candidate_scoring_credit_stripping_instrumental_and_bilingual_f
 [00:01.00] 作曲 : ウミガメ
 [00:02.00] 编曲 : ウミガメ
 [00:03.00] Lyricist: solfa
-[00:16.00]おでこを撫でていく
-[00:16.00]Brushing gently across my forehead
-[00:22.00]すっと、心地良い風
-[00:22.05]A cool and comforting breeze
-[00:27.00]振り返る道
-[00:30.00]遠くの空も透き通る鮮やかさで
-[00:41.00]初めてづくしだよ
-[00:48.00]明日へ進む先も
+[00:16.00]机の上に紙を置きます
+[00:16.00]Put the paper on the desk
+[00:22.00]番号を確認して記録します
+[00:22.05]Check the number and record it
+[00:27.00]箱のふたを閉じます
+[00:30.00]小さな部品を棚に戻します
+[00:41.00]指定された色を選びます
+[00:48.00]午後に結果を報告します
 """
     lines, starts = kp.parse_netease_lyric(raw_lrc, language="ja")
     assert len(lines) == 6 and starts == [16.0, 22.0, 27.0, 30.0, 41.0, 48.0]
-    assert lines[0] == "おでこを撫でていく"
-    assert not any("作词" in ln or "作曲" in ln or "Lyricist" in ln or "Brushing" in ln for ln in lines)
+    assert lines[0] == "机の上に紙を置きます"
+    assert not any("作词" in ln or "作曲" in ln or "Lyricist" in ln or "Put the paper" in ln for ln in lines)
 
     # 7) 无时间戳纯文本歌词也能解析
     plain = "\n".join([
         "作词：测试",
         "作曲：测试",
-        "故事的小黄花 从出生那年就飘着",
-        "童年的荡秋千 随记忆一直晃到现在",
-        "吹着前奏望着天空 我想起花瓣试着掉落",
-        "为你翘课的那一天 花落的那一天",
-        "教室的那一间 我怎么看不见",
-        "消失的下雨天 我好想再淋一遍",
+        "书架上的纸盒 今天放在桌子旁边",
+        "我们记录每一个文字的显示时间",
+        "下一项测试将检查左右两个位置",
+        "画面里的数字依照顺序排列",
+        "电脑读取文件后显示检查结果",
+        "最后保存新的文档留作对照",
     ])
     p_lines, p_starts = kp.parse_netease_lyric(plain, language="zh")
     assert len(p_lines) == 6 and p_starts is None
-    assert p_lines[0].startswith("故事的小黄花")
+    assert p_lines[0].startswith("书架上的纸盒")
 
     # 8) pick_netease_lyrics 端到端 mock 命中
     monkeypatch.setattr(kp, "_netease_search", lambda q, **kw: [off_vocal, good])

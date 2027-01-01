@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [switch]$DownloadModels,
-    [string]$HfRepo = $(if ($env:KTV_HF_REPO) { $env:KTV_HF_REPO } else { 'xin33468/song-mms-aligner' })
+    [string]$HfRepo = $(if ($env:KTV_HF_REPO) { $env:KTV_HF_REPO } else { '' })
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,7 +96,8 @@ try {
     $ModelsDir = Join-Path $Root 'models'
     $v4Path = Join-Path $ModelsDir 'song-mms-v4.pt'
     $v5Path = Join-Path $ModelsDir 'song-mms-v5-ja.pt'
-    if ($DownloadModels -or (-not (Test-Path -LiteralPath $v4Path -PathType Leaf))) {
+    if ($DownloadModels) {
+        if (-not $HfRepo) { throw "Specify a verified licensed Hugging Face repository with -HfRepo; model weights are not bundled." }
         Write-Host "[3.5/6] Downloading pretrained aligner weights from HuggingFace ($HfRepo)"
         New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
         $dlScript = @"
@@ -149,7 +150,7 @@ else:
 
 model = ktv.resolve_aligner_checkpoint()
 if model is None:
-    errors.append("Missing models/song-mms-v4.pt and all fallbacks (v3.5, v3, v2).")
+    print("NOTE: no optional fine-tuned checkpoint installed; supplied-timing mode works and baseline alignment requires separately available upstream weights.")
 elif model.stat().st_size == 0:
     errors.append(f"Empty checkpoint: {model.name}.")
 else:

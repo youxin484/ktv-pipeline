@@ -40,7 +40,7 @@ def test_modded_audio_keywords_strongly_penalized_and_beaten_by_official(bad_tit
         "channel": "Edits Channel",
         "duration": 210,
         "view_count": 2_000_000,
-        "description": "",
+        "■Lyrics\n機械の箱を机の横に置きます\n青色の紙を棚の上に並べます\n今日の記録を三つの欄に分けます\n小さな工具を順番に点検しています\n次の段階では時間を正確に測ります\n表示された文字を画面の端まで読みます\n机の上の各部品を写真で確認してから戻します\n新しい手順を説明してから全員で試します\n": "",
         "url": "https://youtu.be/mod",
     }
     official = {
@@ -49,7 +49,7 @@ def test_modded_audio_keywords_strongly_penalized_and_beaten_by_official(bad_tit
         "channel": "Artist - Topic",
         "duration": 205,
         "view_count": 15_000,
-        "description": "Provided to YouTube by Label",
+        "■Lyrics\n機械の箱を机の横に置きます\n青色の紙を棚の上に並べます\n今日の記録を三つの欄に分けます\n小さな工具を順番に点検しています\n次の段階では時間を正確に測ります\n表示された文字を画面の端まで読みます\n机の上の各部品を写真で確認してから戻します\n新しい手順を説明してから全員で試します\n": "Provided to YouTube by Label",
         "url": "https://youtu.be/off",
     }
     assert kp.has_modded_audio_penalty(modded, song=song) is True
@@ -135,12 +135,12 @@ def test_fetch_video_metadata_json_attaches_bili_referer_ua_and_cookies(tmp_path
             ck = Path(cmd[cmd.index("--cookies") + 1])
             seen_cookie_path.append(ck)
             assert ck.is_file()
-        return SimpleNamespace(rc=0, stdout=json.dumps({"title": "Demo Bili", "description": "lyrics"}), stderr="")
+        return SimpleNamespace(rc=0, stdout=json.dumps({"title": "Demo Bili", "■Lyrics\n機械の箱を机の横に置きます\n青色の紙を棚の上に並べます\n今日の記録を三つの欄に分けます\n小さな工具を順番に点検しています\n次の段階では時間を正確に測ります\n表示された文字を画面の端まで読みます\n机の上の各部品を写真で確認してから戻します\n新しい手順を説明してから全員で試します\n": "lyrics"}), stderr="")
 
     monkeypatch.setattr(kp, "run_cmd", fake_run_cmd)
     meta = kp._fetch_video_metadata_json(bili_url, proxy="", cookies="")
 
-    assert meta == {"title": "Demo Bili", "description": "lyrics"}
+    assert meta == {"title": "Demo Bili", "■Lyrics\n機械の箱を机の横に置きます\n青色の紙を棚の上に並べます\n今日の記録を三つの欄に分けます\n小さな工具を順番に点検しています\n次の段階では時間を正確に測ります\n表示された文字を画面の端まで読みます\n机の上の各部品を写真で確認してから戻します\n新しい手順を説明してから全員で試します\n": "lyrics"}
     assert "Referer:https://www.bilibili.com/" in captured_cmd
     assert kp.BILI_DESKTOP_USER_AGENT in captured_cmd
     assert "--cookies" in captured_cmd
@@ -170,22 +170,22 @@ def test_detect_asr_gibberish_preserves_normal_multilingual_mixed_singing():
     zh_en_mixed = [
         "我想你 every single day",
         "别放手 hold my hand tonight",
-        "爱着你 forever more",
-        "牵着手 don't let go",
-        "在星空下慢慢靠近你的心",
-        "就算世界安静我依然听见你",
-        "时间走过每一个温柔的季节",
-        "你是我唯一不变的约定",
+        "记录数据 local files",
+        "检查结果 ready to go",
+        "书架上的纸盒 今天放在桌子旁边",
+        "我们记录每一个文字的显示时间",
+        "下一项测试将检查左右两个位置",
+        "画面里的数字依照顺序排列",
     ]
     assert kp.detect_asr_gibberish(zh_en_mixed, duration=215.0, language="zh") is None
 
     ja_en_mixed = [
-        "努力 未来 a beautiful star",
-        "夢を 見て my sweet heart",
-        "青い 空へ fly away",
-        "誰にも止められない衝動のまま",
-        "昨日の涙さえ光に変えて",
-        "今すぐ駆け出そう新しい朝へ",
+        "記録 手順 a new test",
+        "資料 番号 check again",
+        "次の 作業 ready now",
+        "機械の箱を机の横に置きます",
+        "青色の紙を棚の上に並べます",
+        "今日の記録を三つの欄に分けます",
     ]
     assert kp.detect_asr_gibberish(ja_en_mixed, duration=195.0, language="ja") is None
 
@@ -441,7 +441,7 @@ def test_pick_video_lyrics_prefers_native_cc_over_english_translation_when_whisp
     fake_meta = {
         "title": "Artist - Moon Serenade",
         "language": "ja",
-        "description": "■Lyrics\n知らない街の音に耳を澄ませ\n夜の風がそっと日々を掠め取っては\n気のないふりで背を向けた箱庭に\n君だけの温度がただ確かにあった\n行き先はもう照らせないサテライト\n辿った道のりに輝きを求めて\n飲み干したはずのガラス瓶の底\n傾けて零した一滴\n",
+        "description": "■Lyrics\n資料の番号を照合して確認します\n机の横に青い箱を置きます\n今日の記録を三つに分けます\n各部品を書類で確認します\n次の手順では時間を測ります\n表示された文字を読みます\n番号を書いて箱を閉じます\n作業の終了を報告します\n",
         "subtitles": {
             "en": [{"ext": "vtt", "url": "https://sub.test/en.vtt"}],
             "ja-ABEK-LQ5PvM": [{"ext": "vtt", "url": "https://sub.test/ja.vtt"}],
@@ -451,7 +451,7 @@ def test_pick_video_lyrics_prefers_native_cc_over_english_translation_when_whisp
         f"00:0{i}.000 --> 00:0{i}.800\nEnglish translated line number {i}" for i in range(1, 8)
     )
     ja_vtt = "WEBVTT\n\n" + "\n\n".join(
-        f"00:0{i}.000 --> 00:0{i}.800\n知らない街の音に耳を澄ませ{i}" for i in range(1, 8)
+        f"00:0{i}.000 --> 00:0{i}.800\n資料の番号を照合して確認します{i}" for i in range(1, 8)
     )
 
     monkeypatch.setattr(kp, "_fetch_video_metadata_json", lambda *a, **kw: fake_meta)
@@ -486,7 +486,7 @@ def test_pick_video_lyrics_prefers_native_cc_over_english_translation_when_whisp
     assert kind == "video_cc"
     assert meta["source"] == "video_cc/ja-ABEK-LQ5PvM"
     assert meta["language"] == "ja"
-    assert lines[0].startswith("知らない街")
+    assert lines[0].startswith("資料の番号")
 
     # Explicit --language en -> strictly respects user choice
     lines_en, meta_en, kind_en = kp.pick_video_lyrics(

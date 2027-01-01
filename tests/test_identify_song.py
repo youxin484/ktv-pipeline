@@ -105,24 +105,24 @@ def test_identify_lyrics_direct_and_fallback_cross_verify(monkeypatch):
         if q == "晴天":
             return [{
                 "artistName": "周杰伦", "trackName": "晴天", "duration": 269,
-                "plainLyrics": "故事的小黄花\n从出生那年就飘着", "syncedLyrics": "[00:28.00] 故事的小黄花",
+                "plainLyrics": "书架上的纸盒\n我们今天记录时间", "syncedLyrics": "[00:28.00] 书架上的纸盒",
             }]
         return []
 
     monkeypatch.setattr(ident, "_lrclib_search", fake_lrc)
     monkeypatch.setattr(ident, "_netease_lyrics_candidates", lambda s, timeout=5.0: [("GYBeat", "晴天", True)])
-    res = ident.identify_lyrics("故事的小黄花")
+    res = ident.identify_lyrics("书架上的纸盒")
     assert res["ok"] is True
     assert res["query"] == "周杰伦 - 晴天"
     assert res["source"] == "lrclib"
 
 
-def test_auto_ktv_direct_url_enforces_600s_limit_and_derives_song_title(tmp_path, monkeypatch):
+def test_auto_ktv_direct_url_enforces_900s_limit_and_derives_song_title(tmp_path, monkeypatch):
     fake_video = tmp_path / "cache" / "v2" / "x" / "Hoshimachi Suisei - BIBBIDIBA (official).mp4"
     fake_video.parent.mkdir(parents=True)
     fake_video.write_bytes(b"mp4")
 
-    # Over 600s must fail BEFORE downloading
+    # Over 900s must fail BEFORE downloading
     monkeypatch.setattr(ktv, "probe_url_candidate", lambda url, p, c: {
         "id": "long1", "title": "1 Hour Mix", "duration": 3600, "channel": "Mix", "url": url,
     })
@@ -130,10 +130,10 @@ def test_auto_ktv_direct_url_enforces_600s_limit_and_derives_song_title(tmp_path
         "https://www.youtube.com/watch?v=long1", "--offline-text", "--ass-only",
         "--outdir", str(tmp_path / "out"), "--cache-downloads", str(tmp_path / "cache"),
     ])
-    with pytest.raises(ktv.KtvError, match="10 分钟以内"):
+    with pytest.raises(ktv.KtvError, match="15 分钟以内"):
         auto_ktv.resolve_video("https://www.youtube.com/watch?v=long1", args, ktv.ApiBudget(0))
 
-    # Valid <=600s video resolves clean Artist - Title for pipeline & LRCLIB
+    # Valid <=900s video resolves clean Artist - Title for pipeline & LRCLIB
     monkeypatch.setattr(ktv, "probe_url_candidate", lambda url, p, c: {
         "id": "8ZP5eqm4JqM", "title": "Hoshimachi Suisei - BIBBIDIBA (official)",
         "duration": 172, "channel": "Suisei Channel", "url": "https://www.youtube.com/watch?v=8ZP5eqm4JqM",
@@ -152,4 +152,4 @@ def test_auto_ktv_direct_url_enforces_600s_limit_and_derives_song_title(tmp_path
     summary = auto_ktv.run_song("https://youtu.be/8ZP5eqm4JqM?si=tracking", args)
     assert summary["ok"] is True
     assert captured["song"] == "Hoshimachi Suisei - BIBBIDIBA"
-    assert captured["max_duration"] == 600.0
+    assert captured["max_duration"] == 900.0

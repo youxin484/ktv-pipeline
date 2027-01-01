@@ -18,7 +18,7 @@ def render(entries, mode):
 
 
 def test_mixed_sweep_weights_use_japanese_mora_and_english_syllables():
-    text = "努力 未来 a beautiful star"
+    text = "記録 未来 a practical test"
     weights = ktv.phonetic_unit_weights(text, "ja")
     assert sum(weights[0:2]) == pytest.approx(3)
     assert sum(weights[3:5]) == pytest.approx(3)
@@ -305,9 +305,9 @@ def test_repeated_low_conf_refrain_does_not_trespass_into_next_lrc_cue():
     waveform = np.full(30 * rate, 0.04, dtype=np.float32)
     activity = ktv.VocalActivityProfile(waveform, rate)
     rows = [
-        {**cue("努力 未来 a beautiful star", 13.0, 14.0), "_ctc_confidence": 0.05},
-        {**cue("努力 未来 a beautiful star", 17.8, 19.8), "_ctc_confidence": 0.05},
-        {**cue("努力 未来 a beautiful star", 20.8, 22.8), "_ctc_confidence": 0.05},
+        {**cue("記録 未来 a practical test", 13.0, 14.0), "_ctc_confidence": 0.05},
+        {**cue("記録 未来 a practical test", 17.8, 19.8), "_ctc_confidence": 0.05},
+        {**cue("記録 未来 a practical test", 20.8, 22.8), "_ctc_confidence": 0.05},
     ]
     refs = {0: 14.0, 1: 16.4, 2: 18.8}
     calls = []
@@ -315,7 +315,7 @@ def test_repeated_low_conf_refrain_does_not_trespass_into_next_lrc_cue():
     def decode(block, lo, hi):
         idx, = block
         calls.append((idx, lo, hi))
-        return [{**cue("努力 未来 a beautiful star", lo + 0.02, hi - 0.01), "_ctc_confidence": 0.05}]
+        return [{**cue("記録 未来 a practical test", lo + 0.02, hi - 0.01), "_ctc_confidence": 0.05}]
 
     ctc.repair_lrc_drift(rows, [0, 1, 2], 30.0, decode, lambda _: None,
                          references=refs, activity=activity, language="ja")

@@ -53,3 +53,21 @@ bin/*.exe
 *.bak
 *.bak-*
 *.log
+
+# Additional local assets and derived outputs (not part of source releases)
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.aac
+*.opus
+*.lrc
+*.srt
+*.webm
+*.mkv
+*.zip
+*.7z

@@ -531,6 +531,22 @@ def run_song(song: str, args) -> dict:
                 kp.log("整理下载缓存失败：%s" % exc, "警告")
 
 
+_UPLOAD_SECRET_RE = re.compile(
+    r'("?(?:SESSDATA|bili_jct|DedeUserID(?:__ckMd5)?|access_token|refresh_token|api[_-]?key|authorization|cookie)"?\s*[:=]\s*"?)([^"\'\s,&;\r\n}]+)("?)',
+    re.I,
+)
+
+
+def _sanitize_upload_error(exc: BaseException, limit: int = 180) -> str:
+    """提取单行脱敏后的 B 站投稿报错摘要，绝不泄露 Cookie/Token。"""
+    raw = _UPLOAD_SECRET_RE.sub(r"\1[REDACTED]\3", str(exc or ""))
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if any(k in ln for k in ("ResponseData", "Error:", "error:", "code:", "失败", "cookie", "Cookie")):
+            return re.sub(r"\s+", " ", ln)[:limit]
+    return re.sub(r"\s+", " ", lines[-1] if lines else raw)[:limit]
+
+
 def _run_song(song: str, args) -> dict:
     t0 = time.time()
     args = argparse.Namespace(**vars(args))
@@ -735,11 +751,13 @@ def _run_song(song: str, args) -> dict:
                             "scheduled_at": actual_ts,
                         }
                     except (Exception, SystemExit) as exc:
-                        kp.log("[自动投稿] B 站投稿失败（已保留本地 MP4）：%s" % exc, "警告")
+                        detail = _sanitize_upload_error(exc)
+                        kp.log("[自动投稿] B 站投稿失败（已保留本地 MP4）：%s" % detail, "警告")
                         upload_result = {
                             "uploaded": False,
                             "upload_status": "upload_failed",
                             "reason": "B 站自动投稿失败（已保留本地 MP4）",
+                            "error_detail": detail,
                         }
     elif args.upload:
         ledger, sync_warn = bili_dedup.sync_channel_ledger(args.biliup_cookie, ledger_path)
@@ -1026,7 +1044,8 @@ def upload_existing_output(target: str | Path, args, *, now: float | None = None
             copyright=getattr(args, "copyright", 0),
         )
     except (Exception, SystemExit) as exc:
-        kp.log("[复用投稿] B 站投稿失败：%s" % exc, "警告")
+        detail = _sanitize_upload_error(exc)
+        kp.log("[复用投稿] B 站投稿失败：%s" % detail, "警告")
         return {
             "ok": False,
             "status": "error",
@@ -1035,6 +1054,7 @@ def upload_existing_output(target: str | Path, args, *, now: float | None = None
             "song": song,
             "title": bili_meta["title"],
             "reason": "B 站投稿失败，请稍后重试或联系管理员",
+            "error_detail": detail,
         }
 
     actual_ts = int(res.get("scheduled_at") or scheduled_ts or 0)
@@ -1109,7 +1129,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="yt-dlp 最大分辨率高度（默认 1080；4K 传 2160，0=不限）")
     p.add_argument("--search-count", type=int, default=5)
     p.add_argument("--min-duration", type=float, default=60.0)
-    p.add_argument("--max-duration", type=kp.duration_limit, default=600.0, help="候选及实际时长上限（秒），0 不限")
+    p.add_argument("--max-duration", type=kp.duration_limit, default=900.0, help="候选及实际时长上限（秒），0 不限")
     p.add_argument("--mode", default="alternating")
     p.add_argument("--asr-model", default="medium")
     p.add_argument("--aligner-ckpt", type=Path,
@@ -1249,6 +1269,8 @@ def main(argv=None) -> int:
             if up.get("cmd"):
                 print("【命令】%s" % " ".join(up["cmd"]))
             print("【投稿】" + json.dumps(upload_summary(up), ensure_ascii=False))
+            if up.get("error_detail"):
+                print("【投稿错误】%s" % up["error_detail"])
             print("【状态】%s" % ("已投稿" if up.get("uploaded") else ("dry-run（未真正投稿）" if up.get("dry_run") else up.get("reason", ""))))
         except KeyboardInterrupt:
             raise

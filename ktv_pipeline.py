@@ -65,7 +65,7 @@ def to_kana_flat(text: str) -> str:
     return t.lower()
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -3667,7 +3667,7 @@ def _classify_lyric_line_lang(text: str) -> str:
     lat_chars = sum(len(w) for w in lat_words)
     cjk_total = kana + hanzi
     if cjk_total > 0 and lat_chars >= 4 and len(lat_words) >= 2:
-        # Genuine bilingual/code-switched single line (e.g. "努力 未来 a beautiful star")
+        # Genuine bilingual/code-switched single line (e.g. "記録 未来 a practical test")
         return "mixed"
     if kana > 0:
         return "ja"
@@ -5601,7 +5601,7 @@ def build_ass(
     margin = lambda value: max(0, round(value * margin_scale))
     lines = []
     lines.append("[Script Info]")
-    lines.append("; 由 ktv_pipeline.py 自动生成（时间戳全部来自本地 forcible alignment）")
+    lines.append("; KTV Pipeline — cue timings supplied by the selected workflow.")
     lines.append("Title: %s" % (title or "KTV"))
     lines.append("ScriptType: v4.00+")
     lines.append("WrapStyle: 2")
@@ -7037,9 +7037,9 @@ def self_test(outdir: Path) -> dict:
         )
 
     demo_lines = [
-        ("夜に駆ける 君の声が聞こえた", "向着黑夜奔跑 听见了你的声音"),
-        ("Never gonna give you up", "永远不会放弃你"),
-        ("逐字扫色字幕自检通过", "逐字扫色字幕自检通过"),
+        ("窓のそばで 小さな文字がひかる", "窗边的小字亮起来"),
+        ("A tiny caption follows the clock", "小字幕跟随时间"),
+        ("这是独立的原创字幕测试", "这是独立的原创字幕测试"),
     ]
     entries = []
     cursor = 1.0
@@ -7055,7 +7055,7 @@ def self_test(outdir: Path) -> dict:
         ass_text = build_ass(entries, mode=mode, font="Microsoft YaHei", font_size=68, lead=1.2, title="自检")
         ass_file.write_text(ass_text, encoding="utf-8-sig")
         out_mp4 = outdir / ("selftest_%s.mp4" % mode)
-        nvenc = detect_nvenc(ffmpeg)
+        nvenc = False  # self-test is intentionally CPU-only
         log("[自检] %s 模式压制（%s）…" % (mode, "nvenc" if nvenc else "libx264"))
         render_video(ffmpeg, test_video, ass_file, out_mp4, nvenc=nvenc, crf=20)
         summaries[mode] = {"ass": str(ass_file), "mp4": str(out_mp4), "size": out_mp4.stat().st_size}
@@ -7099,6 +7099,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("song", nargs="?", default="", help="歌名（留空则必须给 --video）")
     p.add_argument("--video", default="", help="本地视频文件：给了就跳过搜索与下载")
+    p.add_argument("--timings", type=Path, help="Local supplied timing JSON; no ASR, retrieval, API, or upload")
     p.add_argument("--ass-only", action="store_true", help="生成并校验 ASS，跳过视频压制与上传")
     p.add_argument("--outdir", default=str(PROJECT_ROOT / "output"), help="输出目录")
     p.add_argument("--mode", choices=["roll", "next", "bilingual", "alternating", "auto"], default="alternating",
@@ -7160,11 +7161,51 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+
+
+def render_supplied_timings(args):
+    """Render explicitly provided local cue times, without loading or using an aligner."""
+    from supplied_timing import load_supplied_timings, write_lrc
+    if args.upload or args.dry_run_upload or args.cookies_from_browser or args.source:
+        raise fail("--timings is local-only; upload and remote options are not allowed")
+    try:
+        data, entries = load_supplied_timings(args.timings)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise fail("Invalid local timing JSON; check the cue schema and interval bounds.") from exc
+    folder = Path(args.outdir).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "supplied.ass"
+    lrc = folder / "supplied.lrc"
+    ass = build_ass(entries, mode=args.mode, font=args.font, font_size=args.font_size,
+                    lead=args.lead, title=data.get("title", "KTV supplied cues"),
+                    duration=data["duration_s"], bilingual_track=args.bilingual)
+    validate_ass_invariants(entries, ass)
+    target.write_text(ass, encoding="utf-8-sig")
+    write_lrc(entries, lrc)
+    summary = {"alignment": "supplied_timing", "timing_source": data.get("timing_source", "user-provided"),
+               "duration_s": data["duration_s"], "entries": entries,
+               "ass": target.name, "lrc": lrc.name,
+               "input_sha256": hashlib.sha256(Path(args.timings).read_bytes()).hexdigest(),
+               "no_asr_or_network": True}
+    if args.video and not args.ass_only:
+        video = Path(args.video).resolve()
+        if not video.is_file():
+            raise fail("--timings requires an existing local --video file")
+        ffmpeg = require_tool("ffmpeg", "FFMPEG_BIN", "ffmpeg required")
+        mp4 = folder / "supplied_KTV.mp4"
+        render_video(ffmpeg, video, target, mp4, nvenc=False, crf=args.crf)
+        summary["mp4"] = mp4.name
+    (folder / "supplied_timeline.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
 def main(argv=None) -> int:
     _fix_console()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.timings:
+            print(json.dumps(render_supplied_timings(args), ensure_ascii=False, indent=2))
+            return 0
         if args.self_test:
             self_test(Path(args.outdir) / "self_test")
             return 0

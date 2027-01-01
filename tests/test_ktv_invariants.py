@@ -251,7 +251,7 @@ def test_unknown_script_cannot_silently_drop_letters():
 
 
 @pytest.mark.parametrize(("lang", "text", "expected"), [
-    ("ja", "お星さまの引き立て役Ｂです", "ohoshisamanohikitateyakubiidesu"),
+    ("ja", "これは資料Ｂです", "korehashiryoubiidesu"),
     ("ja", "お陰でSです", "okagedeesudesu"),
     ("ja", "C", "shii"),
     ("ja", "これは'B'です Big STAR", "koreha'bii'desubigstar"),
@@ -265,7 +265,7 @@ def test_japanese_letter_names_keep_latin_words_intact(lang, text, expected):
 
 
 def test_ruby_uses_the_same_contextual_reading_as_ctc():
-    text = "全てがあの子のお陰なわけない"
+    text = "今日の作業は皆のお陰で終わった"
     ruby = {pos: reading for pos, _, reading, _ in ktv.ruby_tokens(text)}
     assert ruby[text.index("陰")] == "かげ"
 
@@ -519,7 +519,7 @@ def test_long_interlude_stays_clear_until_countdown():
 
 def test_backing_filter_keeps_vocal_quotes_and_partial_brackets():
     remove = ["(echo)", "（和声）", "[echo]", "【伴唱】", "(echo (quiet))"]
-    keep = ["「誰かを好きになることなんて私分からなくてさ」", "『主唱』",
+    keep = ["「作業の資料を机の上に並べて確認しましょう」", "『主唱』",
             "[aside] we sing [aside]", "(mismatch]", "lead (echo)"]
     assert ktv.drop_backing_lines([{"text": t} for t in remove + keep]) == [{"text": t} for t in keep]
 
@@ -545,9 +545,9 @@ def test_lyric_and_video_cache_require_same_song(tmp_path):
 
 
 def test_lrc_ranker_penalizes_missing_vocal_coverage_and_merged_lines(monkeypatch, tmp_path):
-    lyrics = ["故事的小黃花", "從出生那年就飄著", "消失的下雨天", "我好想再淋一遍"]
-    spoken = "你要等我多久"
-    heard = ["故事的小黄花", "从出生那年就飘着", "消失的下雨天", "我好想再淋一遍"]
+    lyrics = ["書架上的紙盒", "從桌上搬到另一處", "清楚的记录表", "我们再核对一遍"]
+    spoken = "请查看新文件"
+    heard = ["书架上的纸盒", "从桌上搬到另一处", "清楚的记录表", "我们再核对一遍"]
     entries = [(spoken, 0, 0.8, 0.9)]
     for i, line in enumerate(heard):
         start = 40 + i * 6
@@ -580,10 +580,10 @@ def test_lrc_ranker_penalizes_missing_vocal_coverage_and_merged_lines(monkeypatc
 def test_legacy_lrc_cache_is_rescored_and_manual_lyrics_are_kept(tmp_path):
     path = tmp_path / "lyrics_source.json"
     song = "周杰倫 晴天"
-    ktv.write_song_cache(path, song, {"lines": ["消失的下雨天"], "source": "38170393/Sunny Day"})
+    ktv.write_song_cache(path, song, {"lines": ["清楚的记录表"], "source": "38170393/Sunny Day"})
     assert ktv.cached_lyrics(path, song) == (None, None)
-    ktv.write_song_cache(path, song, {"lines": ["我好想再淋一遍"], "source": "本地已校对歌词"})
-    assert ktv.cached_lyrics(path, song)[0] == ["我好想再淋一遍"]
+    ktv.write_song_cache(path, song, {"lines": ["我们再核对一遍"], "source": "本地已校对歌词"})
+    assert ktv.cached_lyrics(path, song)[0] == ["我们再核对一遍"]
 
 
 def test_lrc_search_cleans_full_query_then_prefers_closest_title_match(monkeypatch, tmp_path):
@@ -1191,7 +1191,7 @@ def test_explicit_artist_track_query_prefers_structured_lrclib_then_falls_back(m
     assert ktv.parse_explicit_artist_track("Jay-Z") == ("", "")
     assert ktv.parse_explicit_artist_track("DECO＊27 テレパシ（MV版） feat. 初音ミク") == ("", "")
 
-    lyrics = ["故事的小黃花", "從出生那年就飄著", "消失的下雨天", "我好想再淋一遍"]
+    lyrics = ["書架上的紙盒", "從桌上搬到另一處", "清楚的记录表", "我们再核对一遍"]
     asr_text = "".join(lyrics)
     events = []
 
@@ -1398,30 +1398,30 @@ def test_detect_asr_gibberish_blocks_hallucinations_and_allows_clean_lyrics():
 
     # 5) 正常纯 ASR（含双语副歌、完整中文/日文/英文歌、短测试片段）绝不误杀
     clean_ja_bilingual = [
-        "努力 未来 a beautiful star",
-        "努力 未来 a beautiful star",
-        "努力 未来 a beautiful star",
-        "ランドリー今日はガラ空きでラッキーデイ",
-        "かったりい油汚れもこれでバイバイ",
-        "誰だ誰だ頭の中呼びかける声は",
-        "あれが欲しいこれが欲しいと歌っている",
-        "幸せになりたい楽して生きていたい",
-        "この手に掴みたいあなたのその胸の中",
-        "ハッピーで埋め尽くしてレストインピースまで行こうぜ",
-        "いつか見た地獄もいいところ愛をばら撒いて",
-        "アイラブユー貶してくれ全部奪って笑ってくれマイハニー",
+        "記録 手順 a new test",
+        "記録 手順 a new test",
+        "記録 手順 a new test",
+        "機械の箱を机の横に置きます",
+        "青色の紙を棚の上に並べます",
+        "今日の記録を三つの欄に分けます",
+        "小さな工具を順番に点検しています",
+        "次の段階では時間を正確に測ります",
+        "表示された文字を画面の端まで読みます",
+        "机の上の各部品を写真で確認してから戻します",
+        "新しい手順を説明してから全員で試します",
+        "作業が終わったら番号を書いて箱を閉じてください",
     ]
     assert ktv.detect_asr_gibberish(clean_ja_bilingual, duration=193.0, language="ja") is None
 
     clean_zh = [
-        "故事的小黄花 从出生那年就飘着",
-        "童年的荡秋千 随记忆一直晃到现在",
-        "吹着前奏望着天空 我想起花瓣试着掉落",
-        "为你翘课的那一天 花落的那一天",
-        "教室的那一间 我怎么看不见",
-        "消失的下雨天 我好想再淋一遍",
-        "没想到失去的勇气我还留着",
-        "好想再问一遍 你会等待还是离开",
+        "书架上的纸盒 今天放在桌子旁边",
+        "我们记录每一个文字的显示时间",
+        "下一项测试将检查左右两个位置",
+        "画面里的数字依照顺序排列",
+        "电脑读取文件后显示检查结果",
+        "最后保存新的文档留作对照",
+        "观测结果已记录在表格里面",
+        "整理完工具之后请关闭房间门",
     ]
     assert ktv.detect_asr_gibberish(clean_zh, duration=269.0, language="zh") is None
 

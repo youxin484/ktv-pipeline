@@ -695,3 +695,30 @@ def test_upload_existing_reuse_dedup_cap_missing_and_human_approved(tmp_path, mo
     assert cli_res["bvid"] == "BV1ok0000002"
 
 
+def test_biliup_submit_defaults_to_web_and_sanitizes_errors(monkeypatch, tmp_path):
+    monkeypatch.delenv("KTV_BILIUP_SUBMIT", raising=False)
+    monkeypatch.setattr(kp, "find_biliup", lambda: "biliup")
+    res_web = kp.upload_to_bilibili(
+        tmp_path / "demo_KTV.mp4", None, {"title": "demo"}, source_url="",
+        tid=130, dtime=0, cookie=None, dry_run=True,
+    )
+    assert res_web["cmd"][res_web["cmd"].index("--submit") + 1] == "web"
+
+    monkeypatch.setenv("KTV_BILIUP_SUBMIT", "app")
+    res_app = kp.upload_to_bilibili(
+        tmp_path / "demo_KTV.mp4", None, {"title": "demo"}, source_url="",
+        tid=130, dtime=0, cookie=None, dry_run=True,
+    )
+    assert res_app["cmd"][res_app["cmd"].index("--submit") + 1] == "app"
+
+    monkeypatch.setenv("KTV_BILIUP_SUBMIT", "invalid_mode")
+    assert kp.default_biliup_submit() == "web"
+
+    err = RuntimeError(
+        "INFO SESSDATA=secret_val_123 access_token=tok_xyz\n"
+        'Error: ResponseData { code: 21566, message: "投稿过于频繁" }'
+    )
+    sanitized = auto_ktv._sanitize_upload_error(err)
+    assert "21566" in sanitized
+    assert "secret_val_123" not in sanitized
+    assert "tok_xyz" not in sanitized

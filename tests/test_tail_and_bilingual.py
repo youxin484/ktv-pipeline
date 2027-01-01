@@ -160,21 +160,21 @@ def test_bilingual_cli_defaults_false_and_tail_extend_defaults_true():
 def test_netease_tlyric_timestamp_pairing_only_when_bilingual_enabled(monkeypatch):
     raw_orig = "\n".join([
         "[00:00.00]作词：测试作者",
-        "[00:10.00]夜空を見上げて君を想う",
-        "[00:15.20]遠い記憶が胸を叩く",
-        "[00:20.50]風が運ぶ優しいメロディ",
-        "[00:26.00]涙の跡を照らす星屑",
-        "[00:31.50]もう一度だけ手を繋ぎたい",
-        "[00:37.00]終わらない夢の中で歌う",
+        "[00:10.00]机の上の紙を確認します",
+        "[00:15.20]箱の番号を読み上げます",
+        "[00:20.50]青い道具を棚に並べます",
+        "[00:26.00]新しい記録を表に書きます",
+        "[00:31.50]午後の予定を確認します",
+        "[00:37.00]最後に文書を保存します",
     ])
     raw_tlyric = "\n".join([
         "[00:00.00]翻译：某字幕组",
-        "[00:10.05]仰望夜空思念着你",
-        "[00:15.20]遥远的记忆叩击心扉",
-        "[00:20.60]微风捎来温柔的旋律",
-        "[00:26.00]星尘照亮泪水的痕迹",
-        "[00:31.40]好想再一次牵起你的手",
-        "[00:37.00]在永不终结的梦中歌唱",
+        "[00:10.05]检查桌面上的纸张",
+        "[00:15.20]读出箱子的编号",
+        "[00:20.60]将蓝色工具摆上架子",
+        "[00:26.00]将新记录写在表里",
+        "[00:31.40]确认下午的计划",
+        "[00:37.00]最后保存文档",
     ])
 
     monkeypatch.setattr(
@@ -205,47 +205,47 @@ def test_netease_tlyric_timestamp_pairing_only_when_bilingual_enabled(monkeypatc
     assert called_tlyric["count"] == 1
     assert lines_bi == lines_mono
     assert meta_bi["lrc_trans"] == [
-        "仰望夜空思念着你",
-        "遥远的记忆叩击心扉",
-        "微风捎来温柔的旋律",
-        "星尘照亮泪水的痕迹",
-        "好想再一次牵起你的手",
-        "在永不终结的梦中歌唱",
+        "检查桌面上的纸张",
+        "读出箱子的编号",
+        "将蓝色工具摆上架子",
+        "将新记录写在表里",
+        "确认下午的计划",
+        "最后保存文档",
     ]
 
 
 def test_extract_bilingual_translations_from_same_ts_and_alternating_lrc():
     # 1) Same-timestamp JA + EN pairs
     same_ts_lines = [
-        "君と歩いた夏の道", "The summer road I walked with you",
-        "風がそっと頬を撫でる", "The wind gently brushes my cheek",
-        "忘れないよあの約束", "I won't forget that promise",
-        "また会える日を信じて", "Believing in the day we meet again",
+        "番号を記録した紙", "Paper with recorded numbers",
+        "箱を机の横に置く", "Put the box beside the desk",
+        "次の用紙を点検する", "Inspect the next sheet",
+        "最後の記録を保存する", "Save the last record",
     ]
     same_ts_starts = [10.0, 10.05, 15.0, 15.0, 20.0, 20.08, 25.0, 25.0]
     pri, starts, trans, cnt = kp.extract_bilingual_translations(same_ts_lines, starts=same_ts_starts, language="ja")
     assert cnt == 4
-    assert pri == ["君と歩いた夏の道", "風がそっと頬を撫でる", "忘れないよあの約束", "また会える日を信じて"]
+    assert pri == ["番号を記録した紙", "箱を机の横に置く", "次の用紙を点検する", "最後の記録を保存する"]
     assert starts == [10.0, 15.0, 20.0, 25.0]
     assert trans == [
-        "The summer road I walked with you",
-        "The wind gently brushes my cheek",
-        "I won't forget that promise",
-        "Believing in the day we meet again",
+        "Paper with recorded numbers",
+        "Put the box beside the desk",
+        "Inspect the next sheet",
+        "Save the last record",
     ]
 
     # 2) Alternating JA / ZH lines (no timestamps)
     alt_lines = [
-        "君と歩いた夏の道", "和你一起走过的夏日道路",
-        "風がそっと頬を撫でる", "微风轻轻抚过脸颊",
-        "忘れないよあの約束", "不会忘记那个约定",
-        "また会える日を信じて", "相信重逢的那一天",
-        "遠く離れた空の下", "在遥远分离的天空下",
+        "番号を記録した紙", "记录了编号的纸张",
+        "箱を机の横に置く", "把箱子放在桌旁",
+        "次の用紙を点検する", "检查下一张纸",
+        "最後の記録を保存する", "保存最后一条记录",
+        "工具を棚に戻す", "将工具放回架上",
     ]
     pri2, _, trans2, cnt2 = kp.extract_bilingual_translations(alt_lines, language="ja")
     assert cnt2 == 5
     assert len(pri2) == 5
-    assert trans2 == ["和你一起走过的夏日道路", "微风轻轻抚过脸颊", "不会忘记那个约定", "相信重逢的那一天", "在遥远分离的天空下"]
+    assert trans2 == ["记录了编号的纸张", "把箱子放在桌旁", "检查下一张纸", "保存最后一条记录", "将工具放回架上"]
 
 
 def test_build_ass_bilingual_trans_track_and_default_off_isolation():

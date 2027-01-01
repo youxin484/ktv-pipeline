@@ -12,13 +12,13 @@ import ktv_pipeline as kp
 
 @pytest.mark.parametrize("flags", [[], ["--offline-text"]])
 def test_no_relaxation(monkeypatch, tmp_path, flags):
-    rows = [{"duration": d} for d in (None, 40, 601, 3600)]
+    rows = [{"duration": d} for d in (None, 40, 901, 3600)]
     monkeypatch.setattr(kp, "search_candidates", lambda *a: rows)
     args = auto.build_parser().parse_args(["曲", "--cache-downloads", str(tmp_path), *flags])
-    with pytest.raises(kp.KtvError, match="未找到 10 分钟以内的合适版本"):
+    with pytest.raises(kp.KtvError, match="未找到 15 分钟以内的合适版本"):
         auto.resolve_video("曲", args, kp.ApiBudget(2))
     assert kp.filter_candidates(rows, 60, 0) == rows[2:]
-    assert kp.filter_candidates([{"duration": 600}], 60, 600)
+    assert kp.filter_candidates([{"duration": 720}, {"duration": 900}], 60, 900) == [{"duration": 720}, {"duration": 900}]
 
 
 @pytest.mark.parametrize("parser", [kp.build_parser, auto.build_parser])
@@ -29,7 +29,7 @@ def test_limit_must_be_finite(parser):
 
 
 @pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("limit,duration,ok", [(600, 600.01, False), (600, 600, True),
+@pytest.mark.parametrize("limit,duration,ok", [(900, 900.01, False), (900, 900, True),
                                                 (0, 3600, True), (0, float("nan"), False)])
 def test_probe_before_audio(monkeypatch, tmp_path, cached, limit, duration, ok):
     video = tmp_path / "v2" / ("a" * 20 + "-1080") / "demo.mp4"
